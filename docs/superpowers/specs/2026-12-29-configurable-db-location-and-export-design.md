@@ -1,1131 +1,597 @@
 # Configurable database location and history export — design
 
 - **Topic:** `configurable-db-location-and-export`
-- **Run:** `pm-run-20261124-053737-08935c25`
-- **Date:** 2026-11-24
-- **Status:** revision 31 — retention mappings are durable transaction state with recovery precedence and system collision handling; independent review pending
-- **Approved intent:** both databases get a location setting; export produces one
-  complete database file; changing a location moves the data and leaves nothing behind.
+- **Run:** `pm-run-20261229-105636-613c7839`
+- **Date:** 2026-12-29
+- **Status:** revision 41 — normative design repaired for journal-before-public-link identity binding and deterministic prior-inode rollback; fresh independent review pending
+- **Approved baseline:** original design digest `1b75122a004663f7b6203c23a14d24abed72dd4964f6e48beff17160a349e448` at `e432a83ba74b7489af58671cd7255568ebb50ca0`
+- **Intent:** each database can use a remembered path, `--db` stays per-launch, and complete export/move preserves every retired database family for late external commits.
 
-## 1. Background
+## 1. Goals and governing invariants
 
-appio has two independent databases and neither location can be chosen by the person
-who owns the data. Neither can be exported from the window.
+The console history database and system collector database each have an independent remembered path. A console `--db` value remains a one-launch override. Export produces one complete, independently usable SQLite database file.
 
-| Fact | Where |
-| --- | --- |
-| Console database default: `$XDG_DATA_HOME/appio/history.db`, else `~/.local/share/appio/history.db` | `src/appio/__main__.py:12-17` |
-| `--db` overrides it for one launch only; nothing persists a choice | `src/appio/__main__.py:21`, `:58` |
-| The console opens that file twice: a bootstrap `AppIoStore`, and the managed source `local`, whose URI the history router reads and whose actor owns its own SQLite connection | `src/appio/ui/collector_window.py:2183`, `:2189-2190`; `src/appio/history_source.py:530-561` |
-| The console's local collector writes the same file through `LiveCollector(database_path=...)`; the factory closes over the startup path | `src/appio/ui/collector_window.py:2243-2251`; `src/appio/live.py:261-291` |
-| Managed sources can be retired and re-registered at runtime | `src/appio/history_source.py:783`, `:847` |
-| Daemon database default `/var/lib/appio/iod.db`; the daemon refuses to run unless root and never reads a database path from the environment | `src/appio/iod.py:131-141`, `:1022-1031` |
-| The shipped unit runs with `ProtectSystem=strict` and `ReadWritePaths=/var/lib/appio /run/appio` | `data/systemd/appio-iod.service:22-26` |
-| The daemon requires its database parent to be root-owned, mode exactly `0711`, and the database root-owned, mode `0600`, single link | `src/appio/iod.py:350-371`, `:471-477` |
-| The daemon reads `setup-state.json` from the database's own directory | `src/appio/iod.py:590` |
-| The root export helper has a hard-coded source `/var/lib/appio/iod.db` and a 15 s backup deadline | `src/appio/history_export.py:28`, `:29`, `:348` |
-| The GUI waits 120 s for any helper invocation | `src/appio/ui/collector_window.py:135`, `:2133` |
-| `export-history` exists as a helper verb, but no window control runs it for its own sake; the window only imports the export produced by **disable** | `src/appio/setup_boundary.py:88-100`; `src/appio/ui/collector_window.py:1943-1961` |
-| The helper's result decoder rejects any field outside its exact key set | `src/appio/setup_client.py:43-56`, `:94-114` |
-| A privileged, persisted setting already exists end to end: `set-sample-period` writes a canonical drop-in, reloads, conditionally restarts, and verifies | `docs/superpowers/specs/2026-11-17-sample-period-settings-design.md` |
-| Nothing in the window opens a file chooser or writes a settings file today | no `QFileDialog`/`QSettings` in `src/appio` |
+The following invariants are normative.
 
-## 2. Goal
+1. A move never asks SQLite to create a missing source or destination. Recovery classifies durable records and filesystem identities first. First-use creation is an explicit OS operation using `O_CREAT|O_EXCL|O_NOFOLLOW` before SQLite opens the existing file.
+2. Every transaction, migration, backup, guard, validation, console export and root export SQLite connection uses an admitted file descriptor retained through connection close. The descriptor identity is the transaction proof. `open_database_fd` opens the final component with `O_NOFOLLOW|O_CLOEXEC`, without `O_CREAT`, and validates file type, owner, mode, link count, parent identity, and `(dev, ino)`. SQLite connects through `/proc/self/fd/<fd>?mode=ro` or `mode=rw`. `PRAGMA database_list` is informational resolved-path evidence and is not required to echo the descriptor URI.
 
-Two independent, remembered choices — one per database — plus an export that produces
-one complete database file.
+Steady-state `AppIoStore`, managed-source and daemon connections retain their existing path-based APIs under the instance or service lifetime lock after explicit first-use handling. They are not used for migration, copy, guard, verification or export. A console move holds exclusive instance admission and a system move stops the daemon before retirement, so no cooperating live writer overlaps the move. The design does not claim that an already-open steady-state connection remains bound to its original inode if its public path is replaced by the same owner or a privileged actor outside this move protocol. Such same-owner filesystem mutation is outside the feature threat model.
+3. A move has one authoritative `BEGIN IMMEDIATE` guard on the existing source and a separate descriptor-bound read-only backup connection. Export takes no source writer guard.
+4. A prepared copy is not published. One explicit `publish_verified` call performs no-replace publication and records the durable result.
+5. Retired database history is never unlinked. The main file and any recorded SQLite sidecars move to a durable retained family whose names preserve the SQLite suffix relationship.
+6. The filesystem-only retention reconciler cannot publish receipts, remove a transaction, clear a witness, edit settings, or change service state. It runs only after the owning record reaches console `CONFIG_WRITTEN` or system `DURABLE` through a durable journal replacement.
+7. The console owner publishes `RetentionReceiptV1` before operation-bound record removal. The system owner retains its DURABLE journal and witness through retention, receipt publication, service startup when applicable, and path verification. It publishes `SystemCompletionReceiptV1` before operation-bound record removal, then removes the witness.
+8. A system service that was initially `inactive` or `failed` stays stopped. Its completion may have `reported_database_path: null`. Only a service that was `active` before the operation is started for completion verification.
+9. Configured and daemon-reported paths are separate facts. Status is bound to the existing caller request and its operation ID. There is no mutable latest-result pointer.
+10. Setup helper argv stays fixed. `SetupClient` keeps the one-argument `launch(argv)` seam. Production `_launch_helper(argv)` chooses a 900-second timeout for `set-database`, `export-history`, and `disable` without adding argv parameters.
+11. Pure argument syntax is validated before NSS or filesystem access. Authenticated filesystem and namespace checks follow caller identity establishment and precede mutation.
+12. Existing schema-1 sources are migrated only in the private copy. Complete schema-2 semantic validation includes file-hour state, sampler checkpoints, and handover state.
 
-Success criteria, each observable:
+The feature is not implemented in this worktree. The acceptance contracts below describe future implementation evidence and do not claim that future APIs or tests currently pass.
 
-1. **Defaults unchanged.** With no settings file and no drop-in, both databases resolve
-   exactly where they do today, and a fresh install behaves identically to 0.1.10.
-2. **The console setting persists.** After choosing a new path, the window says a restart
-   completes the move; on the next start the history is moved, the console reads and
-   writes the new file, the old path is gone, and the window's history still shows the
-   moved records.
-3. **The system setting persists.** After a consented change, the collector reports the
-   new database path, the old path is gone, and the service runs exactly when it ran
-   before the change.
-4. **Moving keeps the data.** The moved file opens, passes `integrity_check`, passes the
-   store's schema validation, and has the same per-table row counts as the source.
-5. **Export produces a usable database.** The exported file passes `integrity_check` and
-   schema validation, is mode `0600`, never overwrites an existing file, and can itself
-   be used as either database.
-6. **Failure changes nothing.** A destination that already exists, an unwritable
-   directory, a corrupt source, a refusing service, or an indeterminate configuration
-   leaves the old file and the old setting untouched and reports one exact reason. A
-   cancelled consent reports `cancelled` and changes nothing.
-7. **No writer is lost and no second writer is created.** At every completed change the
-   console's local collector and the local managed source are on the new file or
-   stopped, and the daemon holds either its old or its new file, never both.
+## 2. Baseline and compatibility facts
 
-## 3. Non-goals
+The implementation baseline is `02ecc673feb6f8336d726679988e10e3d91c4659`.
 
-- CSV, JSON, or spreadsheet output; any export format other than one database file.
-- Importing a database produced elsewhere, merging two databases, or "open this file".
-- Per-user system databases, or running the root collector without root.
-- Changing retention, quota, rollup granularity, or schema.
-- Migrating the delegation drop-ins, the socket, the staging directory, or
-  `setup-state.json`; only the history database moves.
-- Making `--db` persist. It stays a one-launch override.
+- `src/appio/schema.py` declares schema version 2 and the 27 application tables `boot`, `app`, `launch`, `sample`, `sample_coverage`, `sample_dev`, `path`, `path_alias`, `file_sample`, `file_coverage`, `file_hour_state`, `sampler_checkpoint`, `file_overflow_unknown`, `boot_file_overflow_unknown`, `collector_epoch`, `collector_interval`, `handover`, `clock_map`, `rollup_app`, `rollup_dev`, `app_boot_total`, `app_boot_dev_total`, `app_boot_file_total`, `app_boot_file_coverage`, `app_lifetime_total`, `gap`, and `store_diagnostic`.
+- `migrations.validate_schema(connection)` returns `None` on success and raises on failure. It does not return a schema or table inventory.
+- The console database default is `$XDG_DATA_HOME/appio/history.db` when `XDG_DATA_HOME` is non-empty, otherwise `~/.local/share/appio/history.db`. Its setting is `$XDG_CONFIG_HOME/appio/settings.json`, otherwise `~/.config/appio/settings.json`. `--db` remains a one-launch override.
+- The system database default is `/var/lib/appio/iod.db` when `APPIO_DATABASE_PATH` is absent or empty.
+- The console opens its database through the bootstrap `AppIoStore`, primary managed local source, and local collector. Production startup must pass one resolved path to all three.
+- `--once`, `run_legacy_once(args)`, and `run_interactive(args)` are compatibility seams. Keep Qt, setup-client, and helper imports outside the `--once` path. Direct composition callers retain their existing argument shape.
+- `src/appio/history_export.py` already uses online backup, root staging, `O_TMPFILE`, caller ownership, fsync, generated non-replacing publication, and an `ExportResult` carrying `path`, `boot_id`, `iod_epoch`, `seq`, and `cutoff_mono_ns`.
+- `disable` already prepares an export, stops the service, verifies shutdown, publishes the caller-owned output, and passes the existing `ExportResult` into `CollectorCoordinator.accept_export`. Preserve that flow.
+- `setup_client.py` rejects unknown response fields. New response decoding must retain exact-schema admission.
+- `data/systemd/appio-iod.service` uses `ProtectSystem=strict` and currently grants writes to `/var/lib/appio` and `/run/appio`.
 
-## 4. Decisions
+## 3. Shared schema section
 
-**D1 — Two settings, two stores, no shared configuration file.**
-
-- The console's choice is user data: `$XDG_CONFIG_HOME/appio/settings.json`, defaulting
-  to `~/.config/appio/settings.json`. Canonical bytes, one trailing LF, mode `0600`,
-  written by the console's own atomic replace. The document also carries
-  `"generation"`, a monotonically increasing integer the console uses to notice that
-  another window changed the setting (D16).
-- The system choice is machine configuration: the drop-in described in D6, written only
-  by the root helper.
-- Neither file is a cache: deleting either returns that database to its default.
-
-**D2 — The console settings file is exact and refuses foreign content.**
-
-```json
-{"database_path":"/absolute/path/history.db","generation":3,"schema":1}
-```
-
-Canonical serialization is `json.dumps(..., sort_keys=True, separators=(",", ":"))` plus
-one LF. `parse_settings(data) -> Settings | None` returns a value only when the bytes have
-exactly these three keys: `schema` is the integer `1`, `database_path` is an absolute string
-with no `..` component and no control character, and `generation` is a positive integer.
-Any other non-empty content is *not ours*:
-
-- at startup with no pending transaction, a foreign or unparseable file is ignored with one
-  `settings_invalid path=<path>` log line and the default is used. With a pending transaction,
-  `settings_foreign` preserves settings bytes, record and both databases and refuses migration;
-  SQLite is never opened on a missing source pathname through the fallback.
-- at change time, it is **refused** (`settings_foreign`) rather than overwritten, because
-  canonical bytes cannot prove authorship and silently replacing a file the console did not
-  write is how a user loses a hand edit.
-
-An absent file is the default state and is created by the first successful change. **A
-pending move is not a settings key**: it lives in its own record (D5), so the settings shape
-never changes when the feature is used (review R5-1).
-
-**D3 — Console resolution order is `--db`, then the setting, then the default.**
-
-`--db` keeps its meaning and is never written to the settings file. While `--db` is in
-effect the Settings row shows the override and `Change…` is disabled with the reason
-("this launch was started with `--db`"), because a change made there would not take effect
-on the next launch. A launch with `--db` also **skips any pending move**: the record stays
-for the next normal launch, and the override path is what that launch uses (review R5-6).
-
-**D4 — One file procedure: `src/appio/database.py`.**
-
-Three functions own every byte of this feature. Both the console and the root helper call
-the same module, so the rules cannot drift apart. It imports `sqlite3`, `os`, `pathlib`,
-`json`, and `migrations.validate_schema`; no Qt, no setup module, no privilege assumption
-(`migrations` imports only `contracts` and `schema`).
+This is the single schema inventory for the companion specification. It exactly mirrors the version-1 record, receipt, request, and result schemas in the current design's exact record-and-writer contract. Later sections use these names and fields. They must not introduce alternate record classes, aliases, fields, or wire keys.
 
 ```text
-guard_source(existing_path) -> Guard            # rw connection holding BEGIN IMMEDIATE
-copy_verified(source, destination, *, record, guard) -> CopyReceipt
-publish_verified(receipt) -> Published             # link + inode check, never rename
-retire_source(record, guard) -> Deferred | Retired # holder scan + manifest-driven rename
-delete_retired(record) -> Deleted | Retained(reason)
-export_verified(source, destination, *, record) -> CopyReceipt
+FileIdentity = {dev:u64, ino:u64, uid:u32, gid:u32, mode:u32, nlink:u64, size:u64}
+DirectoryIdentity = {dev:u64, ino:u64, uid:u32, gid:u32, mode:u32}
+TempSidecar = {suffix:"-wal"|"-shm"|"-journal", identity:FileIdentity|null}
+RetiredEntry = {suffix:""|"-wal"|"-shm"|"-journal", original:absolute_path,
+                retired:absolute_path, retained:absolute_path, identity:FileIdentity}
+Verification = {integrity:"ok", foreign_key_violations:0, schema_version:2,
+                application_id:u64, table_counts:TableCount[], semantic_rows:u64}
+Replacement = null | {stage:"PREPARED"|"PUBLISHED", old_identity:FileIdentity,
+                      new_temp_identity:FileIdentity, backup_name:basename}
+Retention = null | {state:"PREPARED"|"COMPLETE", entries:RetiredEntry[],
+                    receipt_name:basename|null, receipt_identity:FileIdentity|null}
+DurableWitness = {schema:1, operation_id:lowercase_hex32,
+                  destination:absolute_path, destination_identity:FileIdentity,
+                  namespace_sha256:lowercase_hex64, dropin_sha256:lowercase_hex64,
+                  boot_id:uuid36, nonce:lowercase_hex32}
+RetentionReceiptV1 = {schema:1, operation_id:lowercase_hex32, owner_uid:u32,
+                      source:absolute_path, destination:absolute_path,
+                      source_identity:FileIdentity, destination_identity:FileIdentity,
+                      settings_path:absolute_path|null, settings_generation:u64|null,
+                      service_active_state:"active"|"inactive"|"failed"|null,
+                      effective_namespace_sha256:lowercase_hex64|null,
+                      entries:RetiredEntry[]}
+SystemCompletionReceiptV1 = {schema:1, operation_id:lowercase_hex32, owner_uid:0,
+                            destination:absolute_path, namespace_sha256:lowercase_hex64,
+                            retention_receipt_identity:FileIdentity,
+                            service_was_active:boolean,
+                            service_active_state:"active"|"inactive"|"failed",
+                            reported_database_path:absolute_path|null, verified_at_utc_ns:u64,
+                            state:"VERIFIED"}
+RecordRemoval = "NOT_REMOVED" | "VISIBLE_UNPROVEN" | "REMOVED_DURABLE"
+TableCount = {name:string, count:u64}
+CopyReceipt = {operation_id:lowercase_hex32, source:absolute_path, destination:absolute_path,
+               source_identity:FileIdentity, source_parent:DirectoryIdentity,
+               destination_parent:DirectoryIdentity, schema_from:1|2, schema_to:2,
+               application_id:u64, table_counts:TableCount[], verification:Verification,
+               temp_identity:FileIdentity, published_identity:FileIdentity|null}
+ExportReceipt = {operation_id:lowercase_hex32, source:absolute_path, source_identity:FileIdentity,
+                 source_parent:DirectoryIdentity, destination_parent:DirectoryIdentity,
+                 staging_identity:FileIdentity, schema_version:2, application_id:u64,
+                 table_counts:TableCount[], verification:Verification, published_identity:FileIdentity|null}
+RootExportIntentV1 = {schema:1, operation_id:lowercase_hex32, caller_uid:u32,
+                      source:absolute_path, source_identity:FileIdentity,
+                      destination:absolute_path, staging_identity:FileIdentity,
+                      boot_id:string|null, iod_epoch:u64|null, seq:u64|null,
+                      cutoff_mono_ns:u64|null, verification:Verification, state:"PREPARED"}
+RootExportReceiptV1 = {schema:1, operation_id:lowercase_hex32, caller_uid:u32,
+                       source:absolute_path, source_identity:FileIdentity,
+                       destination:absolute_path, published_identity:FileIdentity,
+                       boot_id:string|null, iod_epoch:u64|null, seq:u64|null,
+                       cutoff_mono_ns:u64|null, verification:Verification, state:"PUBLISHED"}
+RootExportWriter.write_intent(intent:RootExportIntentV1) -> RecordDurability
+RootExportWriter.publish_receipt(receipt:RootExportReceiptV1) -> RecordDurability
+RootExportWriter.remove_intent(operation_id:lowercase_hex32,
+                                expected_identity:FileIdentity,
+                                receipt_identity:FileIdentity) -> RecordRemoval
+SetupRequestV1 = {schema:1, operation_id:lowercase_hex32, caller_uid:u32,
+                  verb:"set-database"|"export-history"|"disable",
+                  destination:absolute_path|null, created_at_utc_ns:u64}
+ServiceSummaryState = "unknown"|"off"|"enabled, not answering"|"on, answering"|
+                       "on, needs activation"|"delegation present, accounting inactive"|
+                       "not delegated"
+DatabaseOperationState = "applied"|"applied_not_running"|"unchanged"|"repair"|
+                         "source_in_use"|"holder_scan_unknown"|"service_stop_failed"|
+                         "service_state_indeterminate"|"source_missing"|"source_not_a_database"|
+                         "database_in_use"|"destination_exists"|"temporary_conflict"|
+                         "verification_failed"|"dropin_write_failed"|
+                         "configuration_durability_unknown"|"service_reload_failed"|
+                         "database_path_indeterminate"|"database_path_invalid"|
+                         "database_path_unsupported_characters"|"settings_durability_unknown"|
+                         "record_durability_unknown"|"moved_old_file_retained"|
+                         "recovery_target_exists"|"recovery_missing_entry"|
+                         "database_not_in_effect"|"rollback_failed"|"service_start_failed"|
+                         "operation_unresolved"
+ExportOperationState = "PUBLISHED"|"operation_unresolved"|"destination_exists"|null
+SetupResultV1 = {version:1, verb:string, uid:u32, enabled:boolean|null,
+                 answering:boolean|null, pending_activation:boolean|null,
+                 state:ServiceSummaryState, export_path:string|null,
+                 export_cutoff:ExportCutoff|null, error:string|null,
+                 sample_period:u32|null, sample_period_state:string|null,
+                 database_path:absolute_path|null,
+                 database_state:DatabaseOperationState|null,
+                 configured_database_path:absolute_path|null, reported_database_path:absolute_path|null,
+                 database_identity:FileIdentity|null, database_readable:boolean|null,
+                 database_stage:string|null,
+                 service_active_state:"active"|"inactive"|"failed"|null,
+                 observed_at_utc_ns:u64|null,
+                 retained_paths:absolute_path[]|null, operation_id:lowercase_hex32|null,
+                 receipt_identity:FileIdentity|null, export_state:ExportOperationState}
+ExportCutoff = {boot_id:string|null, iod_epoch:u64|null, seq:u64|null,
+                cutoff_mono_ns:u64|null}
+IodStatusV1 = {protocol:1, type:"status", request_id:string, enabled:boolean,
+               answering:boolean, pending_activation:boolean,
+               ownership_start_mono_ns:u64|null, cursor:Cursor|null, sample_ns:u64|null,
+               database_path:absolute_path|null}
+
+MoveRecordV1 = {
+  schema:1, record_revision:u64, operation_id:lowercase_hex32, owner_uid:u32,
+  request_path:absolute_path|null, request_operation_id:lowercase_hex32|null,
+  request_verb:"set-database"|"export-history"|"disable"|null,
+  request_identity:FileIdentity|null,
+  source:absolute_path, resolved_source:absolute_path, destination:absolute_path,
+  source_parent:DirectoryIdentity|null, destination_parent:DirectoryIdentity|null,
+  source_identity:FileIdentity|null, source_schema_version:1|2|null,
+  copied_schema_version:2|null, application_id:u64|null, table_counts:TableCount[],
+  verification:Verification|null,
+  stage:"PREPARED"|"CREATING"|"COPIED"|"PUBLISHED"|"RETIRED"|"CONFIG_WRITTEN"|
+        "DURABLE"|"ABORTED_OLD_VALIDATED",
+  temp_name:basename, temp_identity:FileIdentity|null, temp_sidecars:TempSidecar[],
+  published_identity:FileIdentity|null, retired:RetiredEntry[],
+  retention:Retention, replacement:Replacement,
+  settings_path:absolute_path|null, settings_generation:u64|null,
+  settings_was_absent:boolean|null, settings_parent:DirectoryIdentity|null,
+  committed_settings_sha256:lowercase_hex64|null,
+  service_active_state:"active"|"inactive"|"failed"|null,
+  prior_dropin_bytes_b64:string|null, prior_dropin_identity:FileIdentity|null,
+  written_dropin_identity:FileIdentity|null,
+  dropin_parent_identity:DirectoryIdentity|null, prior_parent_mode:u32|null,
+  effective_namespace_sha256:lowercase_hex64|null,
+  durable_dropin_sha256:lowercase_hex64|null, transaction_nonce:lowercase_hex32|null,
+  witness_name:basename|null,
+  retention_receipt_name:basename|null, retention_receipt_identity:FileIdentity|null,
+  completion_receipt_name:basename|null, completion_receipt_identity:FileIdentity|null,
+  stage_write_boot_id:uuid36|null,
+  last_outcome:string|null, created_at_utc_ns:u64
+}
+
+RecordDurability = "NOT_PUBLISHED" | "VISIBLE_UNPROVEN" | "DURABLE"
+DropInWriteResult = {durability:RecordDurability,
+                     reason:"none"|"precondition_failed"|"prior_identity_changed"|"write_failed"|
+                            "record_binding_unproven"|"prior_restore_failed"|"readback_failed"|
+                            "parent_sync_failed",
+                     prior_identity:FileIdentity|null, visible_identity:FileIdentity|null}
+DropInWriter.apply(record:MoveRecordV1, desired_bytes:bytes,
+                   journal:JournalWriter) -> DropInWriteResult
+DropInRestoreResult = {durability:RecordDurability,
+                       reason:"none"|"precondition_failed"|"prior_identity_changed"|"restore_failed"|
+                              "readback_failed"|"file_write_failed"|"file_sync_failed"|
+                              "parent_restore_failed"|"parent_state_changed"|"parent_sync_failed",
+                       target_state:"PRESENT"|"ABSENT"|null,
+                       visible_identity:FileIdentity|null, parent_mode:u32|null}
+DropInWriter.restore_prior(record:MoveRecordV1) -> DropInRestoreResult
+JournalWriter.replace(record:MoveRecordV1) -> RecordDurability
+JournalWriter.remove(operation_id:lowercase_hex32, expected_identity:FileIdentity,
+                     terminal_receipt_identity:FileIdentity) -> RecordRemoval
 ```
 
-The **guard is a first-class argument with an explicit lifetime** (R12-2): `guard_source`
-accepts the existing authoritative pathname chosen by recovery, returns the open read-write
-connection holding `BEGIN IMMEDIATE`, `copy_verified` and `retire_source` require it, and it is
-closed after source retirement and deletion complete when the guard protects the original
-source. Recovery classifies the durable record and directory entries before opening SQLite.
-Branches 1/3 that copy and retire a source keep that source's guard through retirement.
-Branches 2/2b that have already retired or deleted the source validate destination identity and
-settings durability, then close any destination guard **before** starting the system daemon.
-They preserve the record and retired entries through startup/status verification. Branch 2b
-requires no source guard because no source retirement remains. An absent source path is never
-opened with SQLite's create behavior. `copy_verified` and `retire_source` always take the same
-live original-source guard when they perform those operations (R25-1).
+All named records use sorted canonical ASCII-safe JSON with exactly one trailing LF. Decoders reject duplicate keys, unknown fields, booleans in integer fields, invalid field/stage combinations, malformed identities and records over 1 MiB before filesystem action. Paths are absolute UTF-8 POSIX strings no longer than 4096 bytes. `prior_dropin_bytes_b64` uses standard padded RFC 4648 base64. `table_counts` is sorted by name. `uuid36` is canonical lowercase UUID syntax. `record_revision` increases on every record replacement. `VISIBLE_UNPROVEN` is a writer return value only and is never persisted as a stage.
 
-`record` is the caller's durable move record (D5); `database.py` only reads and updates the
-fields it owns (`temp_name`, `temp_identity`, `published_identity`, `stage`).
+`ServiceSummaryState` preserves the seven values emitted by baseline `_empty`, `_shape` and `ActivationResult.state`. `DatabaseOperationState` and `ExportOperationState` enumerate the operation outcomes. Section 7.3 defines their field and verb admission rules.
 
-**Trust model, stated once.** For the console the destination directory is the user's own
-chosen directory, where that user already controls their own data, so no privilege boundary
-is crossed. For the root helper it is a root-owned `0711` directory that no other account
-can write (D14). Inside that boundary the procedure pins the directory with one
-`O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` open (the helper uses `setup_boundary`'s
-component walk) and does every create, link, and unlink through that descriptor. It does
-not claim to defeat an attacker who already has the database owner's privilege; it claims
-that no operation follows a symlink or acts on an unpinned name, and that a substituted
-entry is detected before it can be published.
+CREATING precedes main creation. COPIED requires a complete verified temp and table vector.
+PUBLISHED requires a destination link whose directory fsync is proven. RETIRED requires the full
+suffix-derived manifest. For console records, `CONFIG_WRITTEN` requires canonical settings that
+select the published destination at exactly generation `settings_generation + 1`, a verified
+settings-parent identity, the digest of those exact settings bytes, and a proven settings-parent
+fsync. It has no system namespace, fixed-drop-in parent, prior-drop-in or witness fields. For system records, `DURABLE` requires
+proven effective configuration, destination identity, namespace/drop-in digests, transaction nonce
+and the matching immutable witness tuple. It has no console settings-parent commit digest. The
+console initial record uses CREATING with null system fields and null committed settings evidence.
+System PREPARED records use null console fields and the captured stable prior ActiveState, prior
+drop-in bytes/identity or absence, fixed-parent identity and any prior parent mode.
+`record_revision` increases on every replacement. Retention entries in the record and receipt
+must agree exactly.
 
-`copy_verified` rule sequence:
+The settings JSON remains the exact three-key shape `{database_path, generation, schema}` defined in section 5.1. It is separate from `MoveRecordV1` and contains no pending-operation key. The durable and wire records are exactly the inventoried types in section 3.
 
-1. Both paths absolute; source and destination are not the same file by `(st_dev, st_ino)`.
-2. **Guard the source with a real lock.** Open the source read-write and take
-   `BEGIN IMMEDIATE` with `busy_timeout=0`: `IMMEDIATE` takes SQLite's `RESERVED` lock, so
-   no other connection can commit while it is held, and a database that already has a
-   writer refuses `database_in_use` immediately. (Round 4 showed that `BEGIN EXCLUSIVE` on a
-   *read-only* connection proves nothing.) The guard connection stays open, holding the
-   lock, until the source has been renamed and the retired file deleted — not merely until the
-   copy ends.
-3. **Copy from a separate reader.** The backup source is a **second, read-only**
-   connection, because Python's `backup()` on the connection that holds `BEGIN IMMEDIATE`
-   stalls on a WAL database (round-5 probe). The reader sees the pre-write snapshot, which
-   is exactly what the guard fixes in place.
-4. **Temporary, recorded in two steps.** The temporary name
-   `.appio-move-<operation_id>.tmp` is written into the record with
-   `stage: "CREATING"` and no inode **before** the file exists. The file is then created
-   with `O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`, and the record is updated
-   with `temp_identity` and `stage: "COPIED"`. A crash between the two leaves a `CREATING`
-   record naming a file whose name contains this operation's unique id; recovery stats that
-   name, and adopts it as this operation's temporary when it is a regular, root-owned (or
-   caller-owned, for the console) file matching the recorded name — then re-records its
-   inode and continues. A file at that name that is not a regular file, or is owned by
-   someone else, refuses `temporary_conflict` (review R6-1).
-5. **Copy** with `backup(..., pages=256)` into the temporary file, held at
-   `PRAGMA journal_mode=MEMORY` so a WAL source cannot turn it into a WAL database
-   mid-copy; afterwards switch it to `journal_mode=DELETE` and remove any
-   `-wal`/`-shm`/`-journal` sidecar the switch leaves, through the pinned directory.
-6. **Verify the copy**: `integrity_check(1) == ok`, `validate_schema(connection)`, and
-   per-table row counts recorded in the receipt. The counts are not compared with the live
-   source: the guard in rule 2 already fixed the snapshot, and a comparison would be the
-   only racy part (F19, R2-8).
-7. `fstat(tempfd)` must equal `lstat(tempname)` in `(st_dev, st_ino)`; otherwise
-   `verification_failed` and nothing is published.
-8. `fsync(tempfd)`, close it, then **publish without replacement**:
-   `os.link(tempname, destination, src_dir_fd=dirfd, dst_dir_fd=dirfd)` (default
-   `follow_symlinks=True`, so a swapped symlink would link its target), then
-   `lstat(destination)` must equal the recorded temporary inode with `st_nlink == 2`. A
-   mismatch unlinks the destination this call just created and refuses
-   `verification_failed`. `os.rename` is never used, because it replaces an existing
-   destination (R4-2; round-5 probe confirms `os.link` raises `EEXIST` and leaves the
-   existing file intact).
-9. Record `stage: "PUBLISHED"` and `published_identity = lstat(destination)` in the record,
-   then `fsync` the record, then unlink the temporary name (leaving one link) and `fsync`
-   the directory descriptor. The stage write happens **after** the link, so a crash in this
-   window is reconciled by the next rule rather than guessed.
-10. Return `CopyReceipt{source, destination, bytes, schema_version, tables, verified_at,
-    source_identity, published_identity, operation_id}`.
+Only `CONFIG_WRITTEN` admits console retention reconciliation and receipt publication after settings
+bytes, parent identity and digest are revalidated and the settings parent is fsynced. Only system
+`DURABLE` admits service start or system completion publication. Both stage writes require
+`JournalWriter.replace -> DURABLE`. `VISIBLE_UNPROVEN` is a return value, never an on-disk stage.
 
-**Retirement is a complete manifest written before the first rename (R12-1).** The record
-carries `retired: [{original, retired, dev, ino}]`, one entry for **every** file retirement will
-move — the main database and every sidecar present — and the *whole* array is written and
-`fsync`ed before the first rename, and the record's **parent directory is `fsync`ed after that
-write** so the manifest itself survives a power loss that the renames survive. (Round 13
-injected a crash at each of 29 boundaries: a per-entry append left nine of them with an
-unrecorded sidecar at its old name, while recording the complete inventory first recovered
-every case; round 14 showed the same loss is possible if the record's directory entry is not
-flushed before a rename lands.) The renames then happen in a fixed order: **the main file first** (so the old path
-disappears atomically and no process can open an incomplete pair), then each sidecar. Recovery
-treats `retired` as the authoritative list: a file whose entry exists and whose name still sits
-at `original` is renamed forward; a file at `retired` is deleted (or restored, in branch 4) in
-reverse order; an entry whose `retired` name is absent is already finished. "No retired file"
-therefore means *every* recorded entry is absent, which is what branch 2b tests.
+## 4. Database module and filesystem contract
 
-**Manifest moves preserve occupied targets.** Every source-retirement move, sidecar move,
-reverse-order restore, and retired-to-retained relocation uses Linux `renameat2(..., RENAME_NOREPLACE)` relative to pinned directory
-descriptors, with no checked-then-rename fallback. A target matching its own recorded entry is
-an idempotently completed move. An existing target with any other identity returns
-`recovery_target_exists`, preserves both target and retired/original entry and the full record,
-and keeps the affected service stopped. Unsupported atomic no-replace facilities refuse before
-retirement begins. The operation never invokes ordinary replacing rename for a manifest entry.
-This rule applies to D4 branch 4, every forward-recovery rename, and D5/D11 rollback before any
-caller reopens the source path (R28-1). Ordinary atomic replacement remains limited to configuration
-files and the record-bound verified-destination replacement transaction.
+Add or extend `src/appio/database.py` as the shared descriptor-bound SQLite and filesystem module. It imports no Qt or setup module. Runtime-only types used by its public operations include `DatabaseVerification`, `SourceGuard`, `OpenDatabase`, `Published`, `RetentionReady`, `Retired`, and `Deferred`. They are not persistent schema aliases and do not add fields to the schema in section 3. Its public operation shapes are the current-design contracts:
 
-**The source is retired by rename, never compared by metadata (R10-1, R10-2).** A main-file
-`(size, mtime_ns)` fingerprint cannot see a committed WAL-only change — round 10 committed a
-row into the WAL, left the main file byte-identical, and the fingerprint called an outdated copy
-fresh. Rather than trying to fingerprint committed state, the design removes the window in which
-a comparison would be needed: the guard is held across the copy, the publication, and a
-**rename of the source to `.<source name>.retired-<operation_id>`** in its own directory, and the
-settings commit happens only after that rename. The completed move selects the copied history at
-the destination and removes the old database and recorded sidecars. Current-version appio entry
-points participate in the application lock and re-read configuration after acquiring it. A
-separately launched legacy binary or external SQLite client may subsequently create a new file
-at a removed pathname. Such newly created history belongs to that independent process and is
-outside this feature's migration operation. Existing legacy holders discovered before retirement
-still defer the operation, preserving their source history.
-
-**Recovery, in this order** (the record names the `retired` manifest once written):
-
-0. **Retention manifest present** → reconcile its complete retired/retained inode pairs before
-   evaluating any numbered source-retirement branch. For each entry, a matching inode at the
-   retained name is a completed relocation, a matching inode only at the retired name is moved
-   forward with RENAME_NOREPLACE, and a different inode at either expected target is
-   `recovery_target_exists` with all files and the record preserved. Both names absent while the
-   entry is uncompleted is `recovery_missing_entry`, which preserves the record. Matching hard
-   links are reconciled by recorded identity. After every entry is at its retained name, fsync
-   the source directory, durably report all retained paths, and remove the record. Branch 2b may
-   remove a record only when no retention manifest exists or this retention finalization has
-   already completed and been fsynced (R30-1).
-
-1. **Destination published and the source exists at its own name** → first verify the source
-   `(st_dev, st_ino)` equals `record.source_identity`. A mismatch refuses `source_changed`,
-   retaining destination, source and record; no cleanup path may remove the published copy
-   (R18-1/R18-3). Next scan for foreign holders; any holder returns `source_in_use` with both
-   copies and the record retained. With matching identity and no holder, acquire a fresh guard
-   and recopy to a fresh temporary. Persist
-   `replacement:{stage:"PREPARED",old_identity,new_temp_identity,backup_name}` and fsync its
-   parent before touching the current destination. Rename the old published destination to its
-   unique backup and fsync the directory, then link the new temp to the final name, verify its
-   inode, and fsync the destination directory **before** recording `replacement.stage:"PUBLISHED"`
-   or removing the backup (R19-1). Recovery is explicit for each state:
-
-   - `PREPARED`, old destination at final, new temp present → move old to backup, fsync, link
-     new, fsync, record PUBLISHED.
-   - `PREPARED`, backup present, final absent, new temp present → link new, fsync, record PUBLISHED.
-   - `PREPARED`, final matches new temp identity → link landed; fsync destination directory,
-     record PUBLISHED.
-   - `PUBLISHED`, final matches new identity, backup present → retain both until settings are
-     DURABLE, then remove backup.
-   - final and backup absent, temp present → source still matches its recorded inode, so recopy
-     under a new operation id.
-   - Any unrecognized inode combination → refuse and retain every file and record.
-
-   The old verified destination remains until the new final link and PUBLISHED record are
-   directory-durable. Source retirement begins only after that point (R18-4).
-2. **Destination published and any recorded retired entry exists** → complete the manifest:
-   rename forward any entry still at its original name, then **confirm settings durability**
-   (R12-3): a directory `fsync` must succeed before anything is deleted, even when the settings
-   already name the destination. On an `UNPROVEN` outcome the retired files and the record are
-   kept and the start reports `settings_durability_unknown`. Only a `DURABLE` outcome deletes
-   every retired entry and removes the record.
-2b. **Destination published, source absent, all recorded retired entries absent** → the retirement
-   finished; the settings are confirmed durable exactly as branch 2 requires, and only then is the
-   record removed. An `UNPROVEN` outcome keeps it.
-3. **No destination, source at its own name** → copy again from the source.
-4. **No destination, no source, a retired entry present** → restore the manifest in reverse order
-   (sidecars first, main last), `fsync`, and copy again.
-5. **No destination, no source, no retired entry** → refuse `source_missing`; the record is left
-   untouched.
-6. **A destination with any other inode** → refuse `destination_exists`.
-
-
-Every branch is a function of three existence facts and one holder scan, so the state machine is
-total. A crash before the rename leaves the source authoritative and the settings untouched (the
-only price is a repeated copy). A crash after the rename leaves the settings naming a path that
-no longer exists plus a record naming the retired file, which branch 2 completes; that window is
-unreachable by any other process because the exclusive application lock is held through it.
-
-`delete_retired(record)` re-scans `/proc/<pid>/fd` for the **retired** inode. When a foreign
-holder still exists — a process that opened the file between the pre-rename scan and the rename
-— the files are retained under `<source name>.retained-<timestamp>-<operation_id>`. Before
-any retention rename, atomically write the **complete** mapping into the same durable
-transaction record as `retention:{state:"PREPARED",entries:[{retired,retained,dev,ino}]}`,
-fsync the record file and its parent directory, then perform relocations. Every main/sidecar
-entry is included before the first move. Recovery applies retention branch 0 first, so partial
-retention cannot be mistaken for completed deletion. Each move uses
-`renameat2(..., RENAME_NOREPLACE)` through the pinned directory. A target matching its recorded
-inode completes idempotently. An occupied target with another inode returns
-`recovery_target_exists`, preserves target, retired source, every manifest entry and record, and
-keeps the affected service stopped. The record is removed only after **all** retention moves
-and source-directory fsync succeed. Then `retired_in_use` reports the retained path. These
-relocations preserve any previous retained database and the raced opener's current file
-(R29-1). With no holder, the retired files are removed through the
-pinned parent, refusing a replaced inode and tolerating absent sidecars. A stale `.retired-*`
-file with no record is removed by the next start only when it is owned by the caller and its
-name contains an operation id no record references.
-
-
-`export_verified` is rules 4–10 only: **no writer guard, no source deletion**. An export runs
-against the live database and must not block collection; a consistent online backup does not
-need the guard, and round 8 measured a real write failing after five seconds while the guard
-was held (R8-5). It returns the receipt and the caller removes its record when the export
-completes.
-
-**D5 — A console change is recorded now and performed at the next start.**
-
-A running console has a bootstrap store, a managed-source actor, a local collector, and
-possibly a second console process with its own connection; moving the file underneath all of
-that cannot be made safe without stopping writers the console does not own (round 4
-demonstrated a gap commit landing during a copy). So the window never moves a file while the
-application runs. It records the intent, and the move happens at start-up, before any
-window, actor, or collector exists.
-
-The pending-move record and all operation coordination use
-`<passwd home>/.local/state/appio/pending-move.json` and
-`<passwd home>/.local/state/appio/settings.json.lock`, derived from `pwd.getpwuid(os.getuid())`.
-The startup log is `<passwd home>/.local/state/appio/startup-move.log`. These coordination
-paths ignore HOME, XDG_STATE_HOME and XDG_CONFIG_HOME. The settings file retains D1's selected
-XDG_CONFIG_HOME semantics, and the default database retains the existing XDG_DATA_HOME semantics.
-The single pending record carries the absolute selected `settings_path`, captured
-`resolved_source`, and `settings_generation`, plus `settings_was_absent`. Processes with a
-different selected settings path or default source detect that binding under the same canonical
-lock, report `changed_elsewhere` and preserve the pending operation. A second environment cannot
-create a second pending record or cancel an operation from another settings profile. Thus
-per-launch XDG defaults are supported while all pending migration ownership is account-wide
-(R26-1). The pending record is mode `0600`, canonical JSON plus one LF:
-
-```json
-{"schema":1,"operation_id":"<32 hex>","source":"/abs/old.db","destination":"/abs/new.db",
- "settings_path":"/abs/config/appio/settings.json","resolved_source":"/abs/old.db",
- "settings_was_absent":false,"settings_generation":3,
- "stage":"CREATING|COPIED|PUBLISHED","temp_name":".appio-move-<id>.tmp",
- "temp_identity":{"dev":1,"ino":2},"published_identity":{"dev":1,"ino":2},
- "source_identity":{"dev":1,"ino":3},"retired":[],
- "retention":{"state":"PREPARED|COMPLETE","entries":[{"retired":"...","retained":"...","dev":1,"ino":3}]}|null,
- "replacement":{"stage":"PREPARED|PUBLISHED","old_identity":{},"new_temp_identity":{},"backup_name":"..."}|null,
- "created_at":"<ISO>"}
+```text
+open_database_fd(path, *, mode) -> OpenDatabase
+prepare_copy(source_fd, destination_dir_fd, *, record, guard) -> CopyReceipt
+publish_verified(receipt, destination_dir_fd, *, record) -> Published
+retire_source(record, guard) -> Deferred | Retired
+reconcile_retention(record, state_root_fd) -> RetentionReady
+export_verified(source_fd, destination_dir_fd, *, record) -> ExportReceipt
 ```
 
-It is created when the user chooses a path, and its existence *is* the pending state; no
-settings key changes (D2). It is the single discovery point for a later process, so a crash
-after the settings commit is still found on the next start (R5-4). The record is data and is
-replaced atomically. Every settings write, pending Change, pending Cancel, and startup move takes
-an exclusive flock on the canonical stable `<passwd home>/.local/state/appio/settings.json.lock`
-file with a five-second acquisition bound. This lock is never replaced or removed. Under it the caller re-reads settings
-and the pending record before writing. A Change compares the displayed settings generation and
-displayed pending `operation_id` (including absent) with current values. A Cancel first compares
-its selected absolute `settings_path` and resolved source with the pending record under the same
-canonical lock. Either binding mismatch returns `changed_elsewhere` and preserves pending-record
-bytes, settings bytes and database identities, even if the displayed operation ID is current.
-Only after both bindings pass does Cancel compare its displayed `operation_id` with the current
-pending record. Any mismatch returns
-`changed_elsewhere`, refreshes the row, and preserves the newer request. Cancellation is
-permitted only in the initial `CREATING` stage before any owned database temporary has been
-created. Later stages retain their record and report `move_in_progress`. The application lock
-prevents live windows from coexisting with a startup move. The stable settings lock serializes
-writes between live windows; callers acquire instance lock before settings lock in both paths.
+`DatabaseOps` is the rootless-testable Linux filesystem seam. It exposes pinned directory open, `openat`, `lstatat`, descriptor SQLite connect, no-replace link and rename, identity-checked unlink for operation-owned temporary aliases only, fsync, metadata setting, holder scan, and monotonic clock. Production no-replace rename is exactly `renameat2(..., RENAME_NOREPLACE)`. `ENOSYS`, `EINVAL`, and `EOPNOTSUPP` refuse before the first retirement move. There is no replacing-rename or check-then-rename fallback.
 
-**The application lock is what makes "no other writer" true.** Every console process —
-window, `--once`, or start-up sequence — holds a **shared** `flock` on
-`<passwd home>/.local/state/appio/instance.lock`, derived from
-`pwd.getpwuid(os.getuid()).pw_dir` and never from `$HOME`, `$XDG_RUNTIME_DIR`, or any other
-environment variable, so two processes of the same account always open the same inode
-(R7-1). The directory is created once with mode `0700`; the file is created once with mode
-`0600` and never replaced or deleted.
+Holder observation is tri-state. Scan numeric `/proc/<pid>/fd` entries by the source `(dev, ino)`. A result is complete only when every enumerable process directory has been checked. Permission errors, malformed paths, enumeration errors, and a PID that disappears after one retry remain `unknown_pids` and make the scan incomplete. Before retirement, any holder is `source_in_use` and an incomplete scan is `holder_scan_unknown`. Both preserve source, destination and record. After retirement, every database and recorded sidecar is retained regardless of a negative scan. There is no generation barrier that authorizes removal of retired history.
 
-**The lock is never upgraded.** On Linux a failed `LOCK_SH → LOCK_EX|LOCK_NB` conversion
-drops the shared lock (round 8), which would leave the process unprotected exactly when it
-then starts a writer. The sequence therefore takes the exclusive lock first and downgrades
-by closing and reopening, never the other way round:
+`open_database_fd` opens the final component with `O_NOFOLLOW|O_CLOEXEC`, without `O_CREAT`, and validates file type, owner, mode, link count, parent identity, and `(dev, ino)`. SQLite connects through `/proc/self/fd/<fd>?mode=ro` or `mode=rw`. The descriptor remains open through connection close. `PRAGMA database_list` is informational resolved-path evidence. It is not required to echo the fd URI and cannot establish inode identity. The fd and pinned parent entry identities establish that proof. `migrations.validate_schema` may create its private `:memory:` compiled-schema reference connection; it never opens a user database by pathname.
 
-1. **Try `LOCK_EX|LOCK_NB` first.**
-   - **Acquired** — no other appio process is running. Read the settings and the record, and
-     if the record exists perform the move (steps 5–9 below). Then close the exclusive
-     descriptor, take `LOCK_SH` (bounded), and **re-read the settings** before opening the
-     database.
-   - **Not acquired** — another instance holds a shared or exclusive lock. Take `LOCK_SH`
-     with a 180 s bound, and **read the settings only after it is held**. On timeout, exit
-     with `another_instance` and the message that another appio process is using or moving
-     the history; nothing is opened, so nothing can recreate a stale database (review R8-2).
-2. In both branches the database path is resolved **after** the lock is held, never before.
+`guard_source` obtains `BEGIN IMMEDIATE` with `busy_timeout=0`. It owns the source connection, fd, and pinned parent. The backup reader is a separate read-only descriptor-bound connection. The same descriptor lifetime rule applies to private temporary migration/verification connections and console or root-export readers. A missing file is never admitted through SQLite create mode.
 
-**In the running window.** `Change…` validates the selected absolute path and existing writable
-parent, then takes the canonical settings lock and compares the selected settings profile and
-expected operation ID. Choosing the same canonical path or existing inode returns `unchanged`
-before creating a pending record or incrementing a generation. The system helper performs the
-same check before creating a root transaction or stopping the service (R26-3). For a different
-path Change writes the record with
-`stage: "CREATING"`, a fresh `operation_id`, and the destination; it then shows
-`Will move to <path> when appio restarts.` Change and Cancel acquire `settings.json.lock`
-and compare the displayed operation identity under that lock as defined above. A stale Cancel
-returns `changed_elsewhere` and refreshes the row without deleting a newer request. A current
-operation ID from another settings profile or resolved source also returns `changed_elsewhere`.
-The row displays that account-wide pending request with Cancel disabled. The mutation API enforces
-the same binding checks independently of button state (R27-1). An active window holds shared
-instance admission, so a startup move waits until it exits.
+A temporary main file uses an operation-bound name and is created with `O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`. Before its first SQLite open, `MoveRecordV1.temp_sidecars` names the exact `-wal`, `-shm`, and `-journal` suffixes with null identities. After SQLite closes, each observed sidecar is checked through the pinned parent and its exact identity is recorded before any operation-owned temporary sidecar cleanup. A source retirement manifest contains one main entry and every present sidecar, with `original`, `retired`, and `retained` paths derived from one main basename plus the exact SQLite suffix. Independently named sidecars are invalid.
 
-**The move sequence** (executed only while holding the exclusive lock, before Qt exists):
+The retained main basename is `<source basename>.retained-<operation_id>`, and each retained sidecar is that exact basename plus its recorded SQLite suffix. The retired main is `.<source basename>.retired-<operation_id>`, with each retired sidecar using that basename plus its suffix. Record the complete mapping and identities and fsync the record and parent before the first rename. Forward retirement moves main first. Rollback restores sidecars first and main last. Retained sidecars remain independently usable beside the retained main.
 
-1. Take the canonical account-wide `settings.json.lock` and keep it through step 5. Before
-   opening SQLite or changing any database, validate the record's `settings_path`, source and
-   generation against current settings under that lock (R26-2). Absent settings are generation
-   0 and match only a record with `settings_was_absent:true` and the identical captured default
-   source. Foreign/unparseable settings return `settings_foreign` and preserve exact bytes,
-   both databases and record. A profile, generation or source mismatch returns
-   `changed_elsewhere` with the same preservation. The one admitted post-commit state is a
-   canonical setting at `record.settings_generation + 1` selecting the recorded destination,
-   accompanied by the matching published/retired manifest. Recovery skips rewriting that
-   generation. A changed setting with any other combination is never overwritten.
-2. Classify the record and source/destination/retired entries without opening SQLite. Choose
-   the existing authoritative path for this branch, then `guard = guard_source(path)`; pass that
-   same guard to `copy_verified`, `retire_source`, and deletion until the branch completes. A
-   branch with no existing database refuses without opening a path (R18-3).
-3. `retire_source(record, guard)` (D4), holding the same guard: scan for a foreign holder of the
-   source inode, and either defer with `source_in_use` (settings untouched, record kept) or
-   rename the source to the recorded retired name and `fsync` the directory. The guard stays
-   held across this step and is closed only after `delete_retired`.
-4. Write `database_path = record.destination` with `generation + 1` and confirm settings
-   durability. Keep the settings lock held through step 5 or the corresponding recovery-branch
-   exit. D4 branch 2 skips a duplicate settings write when they already name the destination.
-5. `delete_retired(record)` (D4), remove the record, then release the settings lock. Every
-   failure path releases the settings lock in `finally` after preserving its recovery state.
-6. Close the exclusive lock, take the shared lock, re-read the settings, and open the
-   database at the resolved path.
+For recovery from a `CREATING` record, an absent temp permits preparation to begin. An existing temp is adopted only at its predeclared operation-bound temp name after no-follow type/owner/mode/link checks, unchanged parent identity, exact sidecar suffix checks, complete database verification, and exact inode re-recording. Ambiguous names or identities preserve the family and return `temporary_conflict`. A matching final destination link is adopted only when it equals the recorded temp inode.
 
-Failure outcomes, each with exactly one result:
+For a copy, the source may have `user_version` 1 or 2. Backup is taken from one consistent snapshot into the private temp. Version 1 is upgraded only in that temp with `migrations.migrate_empty`. The source is never migrated in place. The result must be schema 2, pass `migrations.validate_schema`, `integrity_check(1)`, empty `foreign_key_check`, exact table inventory, table-count checks, and semantic decoding of every sampler checkpoint, handover row, and file-hour state row. Normalize the temp to `journal_mode=DELETE`, verify metadata and sidecars, and record complete verification before publication.
 
-- **Ordinary failure before retirement** (lock, copy, validation): settings and source remain
-  unchanged; remove only this attempt's incomplete temporary. A verified PUBLISHED copy or
-  PREPARED replacement belongs to branch recovery and is retained with the record, never removed
-  by generic cleanup (R18-1/R18-4). Close the guard and start on the old path only if the old
-  configured source path still exists and passes identity validation.
-- **`source_changed` or `source_in_use`**: retain the published destination, source and record
-  without cleanup (R18-1); for a system move, set `ABORTED_OLD_VALIDATED` and restart the
-  previously active daemon only after the old configuration/path identity is verified (R18-2). Log the reason to
-  `<passwd home>/.local/state/appio/startup-move.log` and show a banner with `Retry`.
-- **Failure after any retirement rename but before a DURABLE settings commit** (retirement,
-  drop-in write, reload, effective-path verification, or settings commit): stop/keep stopped the
-  service, restore **every** retired manifest entry in reverse order (sidecars first, main last),
-  `fsync` the source directory, verify the original main inode and sidecar identities, then
-  restore the prior drop-in and directory mode where applicable, reload, and only then restart
-  the service if it was active. Remove the published copy and record only after the source path
-  and old configuration are verified. If any restore or verification fails, retain the record
-  and both databases, leave the service stopped, and report `rollback_failed`; never let SQLite
-  create an empty replacement at the configured source path.
-- **UNPROVEN settings durability**: do not roll back and do not delete. Preserve the destination,
-  retired manifest, and record, start on the visible destination setting if available, and report
-  `settings_durability_unknown`. A later start repeats the settings-directory `fsync`; only
-  DURABLE proceeds to delete retired files and remove the record.
-- **Failure after DURABLE commit, during retired-file deletion**: the new setting and database
-  are authoritative. Retain the manifest and report `moved_old_file_retained` with the exact
-  retired paths. A later start retries deletion only after the holder scan. If a holder remains,
-  retain and report `retired_in_use` without deleting or silently discarding its writes.
+`verify_database` returns the design's runtime `DatabaseVerification`. Serialization into a durable `Verification` uses the exact fields in section 3. `prepare_copy` and `export_verified` return the design's `CopyReceipt` and `ExportReceipt` respectively. `publish_verified` validates the receipt, parent and temp identities, links the exact temp inode without replacement, verifies the visible inode, fsyncs the destination directory, and only then records PUBLISHED through `JournalWriter.replace`. It removes the temporary alias only after checking its identity and the PUBLISHED record durability. A second publication of one in-memory receipt fails. Once a final link is visible, recovery owns cleanup through the durable record. Temporary cleanup before a visible final link is limited to exact operation-owned identities.
 
-**D5a — The collector factory reads the resolved path.**
+### 4.1 Record durability and cleanup
 
-`run_interactive`'s `local_factory` closes over `database_path`. It instead reads
-`window.database_path`, the value start-up resolution produced; the bootstrap store and the
-primary `ManagedSourceSpec` derive from that same attribute. A moved database is therefore
-opened by the collector and the source from one value (F3). No runtime mutation is offered.
+`JournalWriter.replace` atomically writes canonical bytes, reads them back, fsyncs file and parent, then returns `NOT_PUBLISHED`, `VISIBLE_UNPROVEN`, or `DURABLE`. `NOT_PUBLISHED` proves old record bytes and identity remain. `VISIBLE_UNPROVEN` means the new bytes may be visible but parent durability is unproven. Every caller branches on the return before any database rename, config rollback, service start, or record/receipt removal. `VISIBLE_UNPROVEN` preserves source, destination, config, record, and any witness evidence. Recovery rereads and fsyncs the same exact bytes.
 
-**D6 — The system setting is a fourth fixed drop-in, with two mandatory lines.**
+`JournalWriter.remove` verifies the expected operation ID, exact current record identity and the
+caller-owned durable terminal-receipt identity. It permits a console `CONFIG_WRITTEN` record only
+with its matching `RetentionReceiptV1`, or a system `DURABLE` record only with its matching
+`SystemCompletionReceiptV1`. Every other stage/receipt pair is refused before unlink. It then
+unlinks only through the pinned state-root descriptor and fsyncs the parent. `NOT_REMOVED` requires
+the previous record identity to remain visible. `VISIBLE_UNPROVEN` means absence may be visible
+but the parent fsync failed, so the receipt and system witness stay in place and retry fsyncs the
+same parent. If the record is absent on retry, the caller verifies the matching terminal receipt
+and fsyncs the state-root directory before returning `REMOVED_DURABLE`. This single contract owns
+temporary write, file fsync, atomic replacement, parent fsync and visible-byte/inode reread.
 
-`/etc/systemd/system/appio-iod.service.d/30-database.conf`, canonical bytes:
+Receipt publication uses an operation-specific sibling temporary, file fsync, no-replacement link, and parent fsync. Re-admission requires exact canonical bytes, matching operation/owner, regular mode-0600 single-link file, pinned parent, and matching entry/descriptor identity. A caller records receipt identity only after `DURABLE`.
 
-```
+## 5. Console settings, first use, and move recovery
+
+### 5.1 Path and settings binding
+
+Resolve the console path as `--db`, then canonical setting, then the existing default. Preserve `XDG_DATA_HOME` behavior, and preserve an explicit relative `--db` interpretation relative to the process working directory before making it absolute. `--db` is never persisted and skips a pending move for that launch. A missing explicitly configured setting path or journal-bound source is a refusal, not permission to create an empty history.
+
+The settings file resolves to `$XDG_CONFIG_HOME/appio/settings.json`, defaulting to `~/.config/appio/settings.json`. The default database resolves to `$XDG_DATA_HOME/appio/history.db` when `XDG_DATA_HOME` is non-empty, defaulting to `~/.local/share/appio/history.db`. Preserve per-launch XDG semantics. The settings file keeps exactly `{database_path, generation, schema}`. Canonical bytes use sorted compact JSON and one LF. `schema` is integer 1, generation is a positive integer except the absent initial state treated as generation 0, and the path is absolute with no `..` or control characters. Empty/absent settings mean default. Invalid nonempty settings without a pending record are preserved, logged once as `settings_invalid`, and ignored in favor of default. A change or pending transaction with foreign bytes is refused without overwriting them.
+
+The pending record is `MoveRecordV1` at the passwd-derived `<home>/.local/state/appio/pending-move.json`. The stable account directory is mode `0700`. `instance.lock` and `settings.json.lock` are mode `0600`, pinned, created once, fsynced, and never replaced or removed. The path derives from `pwd.getpwuid(os.getuid()).pw_dir`, never HOME or XDG state/runtime variables. Lock order is instance then settings. Exclusive/shared admission waits at most 180 seconds, and the settings lock waits at most five seconds. No shared-to-exclusive flock upgrade is allowed.
+
+At startup, settings/profile/source/generation are checked before opening SQLite. The absent profile is admitted only when the record captures `settings_was_absent=true`, generation 0, matching settings path, and matching default source. A canonical setting must match the exact path/source/generation. The only post-commit state is generation `record.settings_generation + 1` selecting the recorded destination, with matching publication and retirement evidence. Other changes return `settings_foreign` or `changed_elsewhere` and preserve bytes and file identities.
+
+Console default or permitted `--db` first use explicitly creates its main file with `O_CREAT|O_EXCL|O_NOFOLLOW` beneath an existing user-owned parent before the first SQLite connection. A missing canonical settings path or journal-bound source is a refusal and is never created. Production `main()` acquires startup admission and passes the resolved path/lease to both legacy and interactive branches. Direct-call compatibility remains, with direct calls taking shared admission and following the same explicit first-use order.
+
+### 5.2 Console move owner
+
+Change writes a schema-1 `MoveRecordV1` with a fresh lowercase 32-hex operation ID and stage `CREATING` under the stable settings lock. It records settings profile/source/generation binding and exact destination. Same path or same existing inode returns `unchanged` before record creation. Cancel is allowed only before an operation-owned temporary exists and checks current settings path, source binding, displayed operation ID, and generation under lock.
+
+At the next normal start, the exclusive instance owner classifies journal and filesystem state before SQLite. It guards only an existing authoritative source. The same source guard remains owned by this caller through copy, publication, retirement and retention receipt publication, then closes before the destination is opened for normal console operation. It prepares/publishes the destination, records the complete retirement mapping before the first move, renames main and sidecars with `RENAME_NOREPLACE`, syncs the source parent, and commits canonical destination settings at generation + 1. After verifying settings bytes, it pins the settings parent, records its identity and the exact-settings digest, and fsyncs that parent. It then stores the complete PREPARED retention map in a CONFIG_WRITTEN record. `JournalWriter.replace` must return DURABLE before retention begins. If settings are committed while that stage write is not DURABLE, preserve destination/journal evidence and recover by revalidating settings, parent identity, generation and digest, repeating the parent fsync, and retrying CONFIG_WRITTEN. A VISIBLE_UNPROVEN journal update returns `record_durability_unknown`; NOT_PUBLISHED returns `operation_unresolved`. Neither rolls back or starts retention.
+
+After settings are durable, the console owner runs filesystem retention reconciliation. The reconciler may advance the exact retention mapping and persist `retention.state="COMPLETE"`, but it cannot publish the receipt or remove the transaction. The console owner publishes `RetentionReceiptV1` under `retained-database-<operation_id>.json` in the canonical account state directory, fsyncs it, stores its exact identity in MoveRecordV1 through another DURABLE journal replacement, then removes the matching journal only with CONFIG_WRITTEN and the matching receipt identity. The UI/result path reports exact retained paths from that durable receipt.
+
+Before settings durability, a failure restores every moved manifest entry in reverse order using no-replace rename, sidecars before main, verifies identities, and preserves the record on any conflict. A visible but unproven settings write does not roll back. After settings durability, the destination remains authoritative and retired history remains retained. A retention conflict preserves both inode sets and the transaction.
+
+### 5.3 Recovery branches
+
+The recovery owner uses only `MoveRecordV1` and classifies names before opening SQLite.
+
+| State | Required behavior |
+| --- | --- |
+| Retention mapping is present | First require console `CONFIG_WRITTEN` with exact committed-settings digest/parent identity, or system `DURABLE` with namespace/drop-in/witness tuple. If console settings already select the destination but the record has an earlier stage, re-read settings, pin/fsync the parent, verify generation + 1 and persist the complete PREPARED map with a durable CONFIG_WRITTEN record. Reconcile every derived retired/retained entry with no-replace moves only after that admission. Return filesystem readiness and keep transaction and caller lifecycle evidence. |
+| Destination equals recorded published inode and source exists | Check source identity first, then holder scan. A mismatch or holder preserves both copies and record. Otherwise take a fresh guard and replacement snapshot. |
+| Destination is published and retirement entries exist | Finish forward retirement. The console owner proves settings generation/parent durability, persists CONFIG_WRITTEN with the PREPARED retention map, then may complete receipt and remove its record. The system owner proves DURABLE and keeps journal/witness through service checks. |
+| Destination is published and source plus all retired names are absent | Reconfirm settings/config durability and verify the existing receipt state. The owner still performs finalization. |
+| No destination, source exists at its recorded name | Acquire a guard and copy/publish again. |
+| No destination, no source, retired entry exists | Restore manifest in reverse order with `RENAME_NOREPLACE`, sync and verify, then copy again. |
+| No destination, source and retired entries absent | Return `source_missing`, preserve the record, and do not open a missing SQLite path. |
+| Unrecognized destination or occupied no-replace target | Return the exact conflict, preserve the target and all record-bound entries. |
+
+`VISIBLE_UNPROVEN` is resolved before any source-exists replacement branch. It denies startup/service start and rollback until exact record/config bytes and required parent durability are re-established. A console `CONFIG_WRITTEN` record is eligible only after `JournalWriter.replace` returned `DURABLE`.
+
+## 6. System path, namespace, and lifecycle contract
+
+### 6.1 Path and effective systemd policy
+
+The fixed drop-in is `/etc/systemd/system/appio-iod.service.d/30-database.conf`, with canonical bytes:
+
+```ini
 [Service]
-Environment=APPIO_DATABASE_PATH=<absolute path>
-ReadWritePaths=<the database's parent directory>
+Environment=APPIO_DATABASE_PATH=/absolute/path/iod.db
+ReadWritePaths=/absolute/path
 ```
 
-One trailing LF. The second line is not decoration: the shipped unit sets
-`ProtectSystem=strict` with only `/var/lib/appio` and `/run/appio` writable, so a database
-elsewhere is read-only to the collector without it. `ReadWritePaths=` is additive across
-drop-ins, so this grants exactly one directory and changes nothing else.
+The path is absolute, at most 4096 UTF-8 bytes, has no `..` component or control character, does not end in `/`, is not `/`, and uses only `[A-Za-z0-9._/+-]`. Reject unsupported characters as `database_path_unsupported_characters`. Never quote, escape, or rewrite a selected path.
 
-**Pending-move startup gate.** The unit also gains
-`ExecStartPre=/usr/lib/appio/database-startup-check`. This root-owned executable refuses daemon
-startup when `/var/lib/appio/database-change.json` exists in any nonterminal stage. It does not
-open SQLite. Thus a reboot between source retirement and configuration switching cannot start
-the daemon on the now-missing old pathname (R17-2). The helper alone advances or restores that
-record, then permits the service to start after the selected database path is verified.
+The system parent must already exist, be root-owned and not group/world writable, and every direct entry must be root-owned and not a symlink. It must already be mode `0711`, or be empty so the helper can set `0711` while recording the prior mode. A populated parent is never widened. The helper never creates it. Reject `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/proc`, `/sys`, `/dev`, `/run/systemd`, `/home`, `/root`, `/run/user`, and any path whose canonical ancestor is beneath those trees. The feature adds only the selected database parent to effective writable paths beyond the unit's existing base grants.
 
-**Path character policy (F12).** Both values accept only `[A-Za-z0-9._/+-]` and must not
-end in `/`. systemd's `Environment=` and `ReadWritePaths=` both have quoting rules, and the
-smallest correct answer is to refuse a path those directives cannot carry literally:
-whitespace, `"`, `'`, `\`, `%`, `$`, `:`, `,`, control characters, and non-ASCII are
-refused with `database_path_unsupported_characters`. The helper never escapes and never
-rewrites the user's path.
+One fixed argv-only query is used for effective configuration:
 
-`database_payload(path) -> bytes` and `parse_database_dropin(data) -> str | None` live
-beside the existing payload/parse pairs. The target must be added to `FIXED_TARGETS`,
-`FIXED_CONFIG_TARGETS`, and `_require_expected_content` in `setup_files.py`.
-
-**D7 — The daemon reads the path from the environment, and a bad value never stops it.**
-
-`configured_database(environ=None) -> Path` in `iod.py`, called only from module-level
-`main()` and never as a `DaemonPaths` default argument:
-
-- absent or empty → `DaemonPaths.database` default (`/var/lib/appio/iod.db`);
-- a canonical absolute path with no `..`, no control character, and the D6 character
-  policy → that path;
-- anything else → the default, plus exactly one warning
-  `database_path_invalid value=<repr truncated to 64 characters>`.
-
-**D8 — `setup-state.json` is pinned; the lock follows the database.**
-
-`iod.py:590` resolves `setup-state.json` next to the database, which is correct only while
-the database cannot move. The activation gate belongs to the service, so `_pending` uses
-`setup_files.STATE_ROOT / "setup-state.json"` (`/var/lib/appio/setup-state.json`)
-unconditionally. `STATE_FILE` is defined in `setup_files.py:93` and imported by
-`setup_delegation.py`; that module remains its single definition. `iod.lock` stays beside
-the database (`with_name("iod.lock")`), because it guards that database's single writer.
-
-**D9 — The status reply reports the database path.**
-
-`status` gains an optional `database_path` (absolute string, at most 4096 bytes, no control
-character), validated on both sides exactly as `sample_ns` is. Compatibility is honest: a
-console built before this change holds the old exact-key validator, treats one unknown key
-as a protocol error, and shows the collector as unavailable until the console is restarted.
-It never shows a wrong path.
-
-`ServiceFacts` gains `database_path: str | None`, populated by `production_probe` from the
-status reply. That is the **reported** path: evidence that the daemon is using a file, and
-`None` while the collector is not answering. The **configured** path is resolved
-independently from the merged unit configuration (D11 step 2) and is what the Settings row
-shows, marked `configured, not confirmed` when the collector is silent. The two are never
-conflated.
-
-**D10 — A new argument-carrying helper verb, plumbed end to end.**
-
-`set-database <absolute path>` follows `set-sample-period` through every layer:
-
-1. **Installed shim** (`data/libexec/appio-setup`, stdlib only): the verb joins its verb
-   set; the syntax rule accepts exactly three elements and requires the third to match a
-   shape pattern (`^/[^\x00\n]{1,4095}$`). Every policy decision belongs to the boundary.
-2. **Boundary** (`setup_boundary`): `Invocation.database_path: str | None = None`;
-   `parse_invocation` accepts the three-element form only for this verb, refuses
-   `invalid_verb_or_argument_count` for any other arity or shape, and
-   `database_path_invalid` for a relative path, a `..` component, `/` itself, a length over
-   4096 bytes, a missing or non-directory parent, a parent that is not root-owned or is
-   group- or world-writable, a directory that fails D14, and any character outside D6's
-   policy. The parent check uses the existing component-by-component `O_NOFOLLOW` walk.
-3. **Dispatch, entry point, client, decode**: the same additions as the period verb,
-   including the internal re-validation that synthesizes the same three-element argv.
-   `SetupClient.invoke(verb, *, database_path=None)`; `decode_body` accepts the optional
-   `database_path` string **and** the optional `database_state` token from D11's outcome
-   list, validating both and keeping its exact-key rejection for everything else.
-4. **Consent text** names the exact command and path and states that the service is
-   stopped for the duration of the move.
-
-**D11 — A system change: copy, retire, switch, verify, start.**
-
-A root-owned `/var/lib/appio/database-change.json` record is created and fsynced before any
-mutation. The unit's `ExecStartPre` gate prevents automatic daemon startup while this transaction
-is incomplete.
-
-1. Capture `ActiveState` and resolve the effective path from `systemctl show -p Environment -p
-   EnvironmentFiles -p UnsetEnvironment -p DropInPaths -p ActiveState appio-iod.service`. A
-   non-empty `EnvironmentFiles` or an `UnsetEnvironment` naming `APPIO_DATABASE_PATH` refuses
-   `database_path_indeterminate`.
-2. Stop the service if active. A failed stop is `service_stop_failed`, with no copy/config
-   change. The startup gate's record is already durable, so reboot cannot start it mid-run.
-3. Classify the durable record and the effective source, destination, and retired entries
-   before opening SQLite. Choose an existing authoritative inode for the current recovery branch,
-   then acquire `guard = guard_source(existing_path)`; pass it through `copy_verified`,
-   `retire_source`, and deletion, closing only after the branch completes. If a branch has no
-   existing database path, refuse without SQLite `O_CREAT` (R18-3). Enforce destination file
-   mode/owner and D14 directory rules.
-4. Scan for foreign holders. If any exist, mark the record `ABORTED_OLD_VALIDATED` only after
-   verifying that the old effective configuration still names the source and its inode matches
-   the record; fsync the record, release the guard, and restart the service if it was active.
-   `ExecStartPre` permits this state only when the old path identity and old effective config
-   match; it **does not clear the record**. Settings/config stay unchanged, source remains
-   authoritative, service resumes the old database, and the requested target remains in the
-   durable record for a later retry (R18-2). The next helper run takes the exclusive app lock,
-   stops the old service, reclassifies the record and retries the holder check. Otherwise write and fsync the
-   complete retirement manifest, rename
-   the main file then sidecars, and fsync the source directory. Keep the guard open.
-5. Write the canonical drop-in (D6), run `systemctl daemon-reload`, and verify the effective
-   path unconditionally. The service remains stopped and the startup gate remains closed.
-6. Commit the operation's configuration setting using temp-file fsync, atomic replacement, and
-   parent-directory fsync. On confirmed directory-fsync success, record
-   `stage:"DURABLE"` with `stage_write_boot_id=<current boot id>`, fsync the record and its
-   parent, then write and fsync `/run/appio-setup/database-change-durable-<operation_id>` and
-   fsync `/run/appio-setup` before permitting `ExecStartPre` (R19-2, R25-2). Provision this
-   root-owned directory through the existing helper `LOCK_ROOT` no-follow, root-owned/mode
-   checks. This witness belongs to the helper and lasts until reboot or successful move cleanup.
-   Stopping/restarting `appio-iod.service` removes `/run/appio`, which cannot affect the witness.
-   Remove the operation's witness only after retired entries and the transaction record are
-   durably removed. On a record-stage fsync error, do not create that volatile
-   witness; retain both databases and the record. The same-boot gate requires the matching
-   witness. After reboot, a DURABLE record whose `stage_write_boot_id` differs from the current
-   boot is accepted because those bytes demonstrably survived the reboot. This gives an
-   explicit ambiguity rule for the record's own durability. A settings `UNPROVEN` result remains
-   pre-DURABLE; recovery retries its directory fsync before setting the stage. A FAILED commit
-   restores the source/config as below.
-7. On `DURABLE`, complete all required identity/durability checks and release any destination
-   writer guard before daemon startup. Retain an original-source guard only when it protects a
-   distinct retired original inode through source cleanup. In branch 2b the source is already
-   gone, so no write guard remains when startup is attempted. Start only if the service was
-   active before. `ExecStartPre` requires the recorded DURABLE state, the destination effective
-   path and the specified witness. Verify the daemon's reported `database_path`. Keep the record
-   and retired entries on any startup/status failure, preserving destination commits (R25-1).
-8. After successful verification, finalize retired deletion or retention through D4's manifest
-   recovery. On `recovery_target_exists` during cleanup, including a collision **after daemon
-   startup**, stop the daemon, preserve the DURABLE record, witness, destination and every
-   retired/retained entry, and return that exact decodable state. Never roll back committed
-   destination rows. Resume retention branch 0 under the helper lock on retry. On success,
-   fsync the source directory, durably report retained paths when applicable, remove the record
-   and witness, then close any original-source guard. An initially inactive service stays stopped.
-9. Outcomes are `applied`, `applied_not_running`, `unchanged`, `repair`, `source_in_use`,
-   `settings_durability_unknown`, `moved_old_file_retained`, `retired_in_use`,
-   `recovery_target_exists`, `recovery_missing_entry`, `database_not_in_effect`,
-   `rollback_failed`, and `service_start_failed`. `decode_body` accepts every token in this list.
-
-**Rollback and post-start failure.** Before a DURABLE switch, any failure restores the manifest
-in reverse order, fsyncs the source directory, verifies original inodes, restores the previous
-drop-in and directory mode, reloads, and only then restarts the service if it was active. If any
-restore/verification fails, retain record and both databases, keep service stopped, and report
-`rollback_failed`. After DURABLE switch, the destination is authoritative. If startup/status
-verification fails, do not roll back or delete it. Stop the service if necessary, retain
-record/retired files and destination, and report `database_not_in_effect` or
-`service_start_failed` for retry. Rows committed after start remain authoritative (R17-1).
-
-On every boot, `ExecStartPre` reads the record. `PREPARED` and every pre-DURABLE stage block
-startup until helper recovery. `ABORTED_OLD_VALIDATED` permits startup on the old path only when
-both the old effective config and recorded source identity match; it leaves the pending target
-record intact for retry. `DURABLE` permits startup only on the destination and only with a
-same-boot volatile witness or a record observed from a later boot. A DURABLE record selecting the destination permits startup, while the record
-remains until daemon verification and retired-file cleanup finish. This closes the reboot window
-between retirement and drop-in switching (R17-2).
-
-**D12 — The existing root export follows the configured path.**
-
-The export source is the daemon-reported `database_path` when the service answers (D9).
-When it does not answer, the source is resolved from the merged configuration as in D11
-step 2; when that is indeterminate the export refuses `source:database_path_unresolved`
-rather than exporting the wrong file. The destination policy is unchanged: a generated,
-non-replacing name in the caller's home, validated against the caller's identity. No new
-root command accepts an arbitrary destination.
-
-**D12a — Export timeouts follow the data (F15).**
-
-`EXPORT_TIMEOUT_SECONDS` becomes a parameter with default `max(15, physical_size / 32 MiB
-per second)` seconds, capped at 15 minutes, and the interactive window passes that
-parameter. The deadline still aborts a stalled backup; it no longer aborts a large healthy
-one.
-
-**D13 — The window gets two Settings rows.**
-
-| Row key | Caption | Controls | Object names |
-| --- | --- | --- | --- |
-| `history_database` | `History database (this app)` | current path, pending path, `Change…`/`Cancel`, `Export…`, status line | `history_database_row`, `history_database_path`, `history_database_change`, `history_database_export`, `history_database_status` |
-| `system_history` | `System services history` | path label, `Change…`, `Export…`, status line | `system_history_row`, `system_history_path`, `system_history_change`, `system_history_export`, `system_history_status` |
-
-Rules:
-
-- The console row shows the current path; when a pending-move record exists it shows
-  `Will move to <path> when appio restarts.` with `Cancel` in place of `Change…`. Cancel uses
-  the displayed operation identity under the stable settings lock (D5). `Export…` always
-  exports the current file and is unaffected by a pending change.
-- **Enablement (F13, R2-10, single rule).** Both system controls are driven by the
-  *configured* path from D9. `Change…` is enabled when that path is determinate, even while
-  the service is stopped. `Export…` is enabled when that path is determinate **and** the
-  source file is readable. When the configured path cannot be determined, both are disabled
-  with the reason, and the row shows no path. When the path is known but the collector is
-  silent, the row shows it with `configured, not confirmed`. There is no state in which a
-  control is enabled and the reason text says it cannot work.
-- `Change…` opens `QFileDialog.getSaveFileName` with the current directory and
-  `history.db`/`iod.db` preselected (a directory is created by that dialog only; the system
-  path's directory must already exist). The system row then shows the existing
-  `ConsentDialog` with D10's text.
-- `Export…` on the console row opens the same chooser and calls `export_verified`, reporting
-  the written path. `Export…` on the system row runs `export-history` with D12a's deadline
-  and reports the generated path from the reply.
-- Every long operation shows the working state, keeps the dialog open, and reports no
-  success before its verification step.
-- `SettingsDialog.ROWS` and `focus_row` gain both keys; `CollectorWindow.open_settings`
-  accepts both.
-
-**D14 — A system database lives in a dedicated directory with the daemon's exact mode.**
-
-The destination's parent must be an existing directory that satisfies **all** of:
-
-1. root-owned, and not group- or world-writable;
-2. every entry in it is root-owned and is not a symlink. That is the whole rule, and it is
-   why the rule is stated as an ownership invariant rather than a name allowlist: appio's own
-   state set is not finite in advance (round 5 found `staging/` and `probes/<uid>/`, round 6
-   found `sample-period.complete.json`), so any enumerated list is wrong the next time appio
-   adds a file. A directory whose entries are all root-owned contains nothing an unprivileged
-   account controls, which is exactly the property that makes rule 3's mode change safe, and
-   any non-root-owned entry still refuses the directory (R3-3, R4-4, R6-3);
-3. either already at mode exactly `0711`, or **empty**, in which case the helper sets
-   `0711` and records the previous mode for rollback (R3-4). A populated directory is never
-   widened: round 8 showed that a `0700` directory of root-owned `0644` files becomes
-   readable by other accounts once it is `0711`, so a populated directory must already carry
-   the exact mode the daemon requires.
-
-Refused `database_directory_shared`: `/`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`,
-`/boot`, `/proc`, `/sys`, `/dev`, `/run/systemd`, any `/home/<user>` directory, any
-directory owned by a non-root account, and any directory with an entry outside rule 2. The
-helper **never creates a directory**. No `ReadWritePaths` entry ever points at anything but
-the one dedicated directory.
-
-**D15 — Timeouts and interruption.**
-
-The console waits 15 minutes for `set-database` and 15 minutes for `export-history`,
-instead of the 120 s used by the other verbs (F14). A timeout is neither success nor
-failure: the row shows `checking`, re-reads the effective configuration and the reported
-status once, and reports the completed outcome or `change_pending` naming the exact state it
-can see. Interruption is safe by construction: deletion is last, publication is a no-replace
-link reconciled by existence facts, and the record survives until the retired file is deleted (D4).
-
-**D16 — Concurrency and convergence.**
-
-- **One application lock at one canonical path.** Current-version console entry points hold a
-  shared flock on `<passwd home>/.local/state/appio/instance.lock` for their lifetime. A startup
-  move acquires it exclusively first (D5), and reads configuration only after locking. Existing
-  legacy holders cause deferral when detected. A later launch of a legacy binary or unrelated
-  SQLite client can create a separate database at the former path as described in D4.
-- **Two instances starting together** attempt exclusive admission first. Any process that fails
-  obtains shared admission and re-reads settings before opening SQLite. No shared-to-exclusive
-  upgrade is attempted.
-- **Change and Cancel** hold shared instance admission, then take the stable exclusive
-  `settings.json.lock` and re-read pending operation identity as defined in D5. Stale displays
-  cannot overwrite or cancel a newer operation.
-- **The settings file** is replaced atomically under that same lock. A row refreshes after
-  a successful write or a `changed_elsewhere` result.
-- **The system move** holds the helper's existing exclusive lock for its whole duration.
-
-## 5. Architecture
-
-```
-console (user)                                 root helper
-┌────────────────────────────────────┐         ┌──────────────────────────────┐
-│ __main__: --db > settings > default│         │ shim → boundary → dispatch   │
-│   + start-up pending-move sequence │         │   set-database <abs path>    │
-│        │                           │         │        │                     │
-│        ├─ settings.py (read/write) │         │        ↓                     │
-│        ↓                           │         │ server: stop / copy / verify │
-│ collector_window                   │         │   drop-in + reload           │
-│   ├─ CollectorCoordinator (writer) │         │   verify effective path      │
-│   ├─ ManagedSourceRegistry (reader)│         │   delete old file            │
-│   └─ Settings rows + QFileDialog   │         │                              │
-│        │                           │         │      ↓                       │
-│        ↓                           │         │  database.py (shared)        │
-│ database.py                        │◀───────▶│                              │
-└────────────────────────────────────┘         └──────────────────────────────┘
-                    │                                       │
-                    └──────────── SQLite file ──────────────┘
+```text
+systemctl show appio-iod.service --property=LoadState,Environment,EnvironmentFiles,UnsetEnvironment,DropInPaths,UnitFileState,ActiveState,ProtectSystem,ProtectHome,ReadWritePaths,ReadOnlyPaths,InaccessiblePaths,RootDirectory,RootImage,BindPaths,BindReadOnlyPaths --no-pager
 ```
 
-New modules: `src/appio/database.py` (copy, verify, publish, finish, record recovery; no Qt,
-no setup import, no privilege assumption) and `src/appio/settings.py` (parse, serialize,
-resolve, atomically write, and lock the settings and pending-record operations using the stable
-`settings.json.lock` with operation-ID comparison.
+Only systemd's collection-valued `EnvironmentFiles` property may be omitted. Omission is the exact empty-collection representation observed for a loaded unit and is normalized to `[]`. One property line with an empty value is also normalized to `[]`. Repeated lines are retained in order for diagnostics; any nonempty value is rejected, and multiple empty values are malformed. All scalar properties in the fixed query remain mandatory, including `LoadState`, `Environment`, `UnsetEnvironment`, `DropInPaths`, unit/active state, and every namespace property. A missing scalar or unsuccessful query fails closed. `LoadState` must be `loaded`. The normalized `EnvironmentFiles` collection must be empty. `UnsetEnvironment` must not name or pattern-match `APPIO_DATABASE_PATH`. Environment tokenization must identify zero or one unambiguous `APPIO_DATABASE_PATH=<value>` assignment. Other complete, unambiguous environment tokens are ignored. An absent or empty assignment selects `/var/lib/appio/iod.db`. An invalid target value follows daemon fallback semantics for passive reporting but is marked invalid, and every mutation refuses until the old source is unambiguous. Parse property lines at the first `=` and accumulate repeated `EnvironmentFiles` values. `DropInPaths` is retained for diagnostics and must include the appio database drop-in for a non-default configured path. Never infer effective state from `systemctl cat`.
 
-Changed modules: `__main__.py` (resolution and the start-up move), `ui/collector_window.py`
-(rows, pending record, export, timeouts), `iod.py`, `ipc_models.py`, `collector_owner.py`,
-`setup_boundary.py` / `setup_files.py` / `setup_service.py` / `setup_client.py`,
-`history_export.py`, `data/libexec/appio-setup`, `README.md`. `history_source.py` is **not**
-changed: a start-up move needs no runtime retirement.
+`ProtectSystem` must be one of `no`, `yes`, `full`, or `strict`. Verify that effective `ReadWritePaths` makes the selected database parent writable while retaining the existing unit's base grants. `ProtectHome` must be `no` for a database path beneath `/home`, `/root`, or `/run/user`. Values `read-only`, `tmpfs`, or `yes` reject paths beneath those trees. Reject any database path beneath a normalized `InaccessiblePaths` or effective `ReadOnlyPaths` entry. Any nonempty `RootDirectory`, `RootImage`, `BindPaths`, or `BindReadOnlyPaths` is unsupported. Run every namespace check when the service is inactive. Never use service start as the first visibility test. `ActiveState` must be a stable `active`, `inactive`, or `failed` value before mutation.
 
-## 6. Data flow
+The canonical namespace digest is SHA-256 over canonical JSON for exactly `ProtectSystem`, `ProtectHome`, normalized `ReadWritePaths`, `ReadOnlyPaths`, `InaccessiblePaths`, `RootDirectory`, `RootImage`, `BindPaths`, `BindReadOnlyPaths`, and the resolved destination. Exclude `ActiveState`, timestamps, journal identities, and receipt identities. Recheck the exact digest before durable admission and startup.
 
-**Console change.** row → chooser → stable settings lock and operation-ID comparison → write
-pending record → restart → exclusive instance admission → stable settings lock → read settings →
-`copy_verified` (guarded, separate reader) → `retire_source` → settings commit →
-`delete_retired` → open the new file.
+### 6.2 System transaction owner
 
-**Console export.** row → chooser → `export_verified` → verify → report path.
+`DropInWriter.apply(record, desired_bytes, journal)` opens the fixed parent no-follow and requires its stable `(dev, ino, uid, gid)` identity to equal the durably recorded `dropin_parent_identity`. Before any mode change, service stop or target publication, a system `PREPARED` record must be `DURABLE` and contain the exact prior target bytes/identity or absence, parent identity, prior mode and stable service state. If that journal write returns `NOT_PUBLISHED` or `VISIBLE_UNPROVEN`, do not change parent mode, service state or fixed target.
 
-**System change.** row → chooser → consent → helper: capture state → resolve effective path
-→ stop (if active) → copy → directory rules → drop-in → reload → verify effective path →
-start (if active) → verify reported path → delete old → reply → row shows the reported path.
+The apply stages desired bytes and root/mode metadata in an `O_TMPFILE` inode under the pinned fixed parent. It fsyncs the anonymous inode, captures its `(dev, ino)`, and uses the supplied journal writer to durably bind `MoveRecordV1.written_dropin_identity` before creating a public link. If identity binding returns `NOT_PUBLISHED`, the fixed target and prior-parent state remain unchanged and no operation link exists. Return `NOT_PUBLISHED/write_failed`. If binding returns `VISIBLE_UNPROVEN`, return `VISIBLE_UNPROVEN/record_binding_unproven` without changing the fixed target or creating any operation link. The owner reports `record_durability_unknown`, keeps the service stopped and preserves PREPARED evidence. No rollback, start, retention or evidence removal is allowed until exact journal bytes are reread and fsynced.
 
-**System export.** row → helper `export-history` → source from the reported path or the
-merged configuration → staged backup, validated, linked into the caller's home → reply → row
-reports the path.
+After the identity is durably bound, apply handles the exact prior target without replacement of unrelated entries. For an absent prior target, link the anonymous inode directly to the fixed basename with no-replace publication. An occupied basename is `NOT_PUBLISHED/prior_identity_changed` and remains untouched. For a present prior target, derive the only permitted backup alias as `30-database.conf.previous-<operation_id>` in the pinned parent. Rename the exact `prior_dropin_identity` inode to that absent alias with `renameat2(RENAME_NOREPLACE)`, then link the anonymous operation inode at the now-absent fixed basename with no-replace publication. Verify the fixed target matches the durably bound `written_dropin_identity`, and the backup alias matches `prior_dropin_identity`. If the fixed target is occupied by a different inode, preserve it and the prior backup and return `NOT_PUBLISHED/prior_identity_changed`. If publication fails with the fixed basename absent, restore the prior backup to the fixed name with `RENAME_NOREPLACE`, verify its inode and fsync the parent before `NOT_PUBLISHED/write_failed`. If restoration cannot be proven, return `VISIBLE_UNPROVEN/prior_restore_failed` and preserve all evidence. After successful publication, verify exact target bytes/metadata and prior-target disposition, fsync the fixed parent, and return `DURABLE` only after every required file and parent fsync succeeds.
 
-## 7. Error handling
+On retry, first resolve an uncertain journal replacement by rereading and fsyncing the exact bytes. A fixed target containing desired bytes is adoptable only when its no-follow `(dev, ino)` equals the now-DURABLE `written_dropin_identity`. A null or different recorded identity means preserve the target, return `prior_identity_changed`, and never bind ownership from public bytes or metadata. For a prior-present operation without a durable written identity, retry may prepare a new anonymous output only when the fixed target still equals the exact recorded `prior_dropin_identity` and the deterministic backup alias is absent. For a prior-absent operation, the fixed target must remain absent. Any newly staged inode is durably bound before public target or backup-link mutation. If a visible target has the already-bound operation identity, retry verifies exact bytes/metadata and fsyncs the inode and parent before returning `DURABLE`. Every other target/backup combination remains unresolved and is preserved.
 
-| Situation | Behaviour |
+
+Before stopping an active service or changing the fixed parent's mode, the owner captures the exact prior drop-in bytes/identity or absence, the fixed parent's full `dropin_parent_identity`, the prior mode when a change is needed, the stable service state, and the transaction operation ID in a system `PREPARED` record. `JournalWriter.replace -> DURABLE` is required before parent-mode widening, service stop, or target publication. If that write is `NOT_PUBLISHED` or `VISIBLE_UNPROVEN`, no service or parent-mode change occurs. The recorded parent identity and mode therefore remain durable inputs to rollback.
+
+
+`DropInWriter.restore_prior(record)` requires the pinned fixed parent identity to match the durable `dropin_parent_identity` and restores the fixed target and parent state captured by `MoveRecordV1`, using no-follow target operations. If prior drop-in bytes and identity are present, the current target must have the same stable `(dev, ino)` pair as `written_dropin_identity` and remain a regular single-link file. Restore the prior bytes in place on that exact inode, then apply the prior uid, gid and mode. In-place restoration preserves the operation-owned inode pair across a crash. On retry, prior bytes and metadata are accepted only on that same pair; a partial write on that pair is rewritten to the exact prior state. A same-byte file with any other inode is `prior_identity_changed` and remains untouched.
+
+If the prior drop-in bytes and identity are null, remove only the no-follow target with the operation-written `(dev, ino)` pair and exact `database_payload(record.destination)`. If it is already absent, retry revalidates the pinned parent and absence. `prior_parent_mode` is non-null only when the operation changed an initially empty parent's mode to `0711`; it therefore requires null prior-drop-in bytes and identity. A recorded prior file requires null `prior_parent_mode`. Before changing a target in that case, require that it is the parent's only entry, or that the directory is already empty on retry. After removing it, verify the directory remains empty, restore `prior_parent_mode` with the pinned directory descriptor, verify the resulting mode, and fsync the parent. If an entry appears after target removal, preserve it and return visible-unproven `parent_state_changed`. When `prior_parent_mode` is null, leave and verify the required `0711` mode. Every durable restore returns a non-null `parent_mode` equal to the recorded prior mode when present, or `0711` otherwise.
+
+
+
+`DropInRestoreResult` has closed state/reason pairs. `NOT_PUBLISHED` permits only `precondition_failed`, `prior_identity_changed`, or `restore_failed`, and proves no target or parent-mode mutation occurred during the call. `VISIBLE_UNPROVEN` permits only `readback_failed`, `file_write_failed`, `file_sync_failed`, `parent_restore_failed`, `parent_state_changed`, or `parent_sync_failed`; target bytes, identity, or parent mode may be visible but are not durably resolved. `DURABLE` permits only `reason:"none"`. For a recorded prior file it requires `target_state:"PRESENT"`, exact prior bytes and metadata, and non-null `visible_identity` with the same `(dev, ino)` as `written_dropin_identity`. For a recorded prior absence it requires `target_state:"ABSENT"` and null `visible_identity`. In both cases `parent_mode` is non-null and equals the prior mode when `prior_parent_mode` is recorded, otherwise `0711`. A present target requires file and parent fsync; an absent target requires parent fsync. Invalid combinations of prior bytes, prior identity and prior parent mode are refused before mutation.
+
+
+
+If the service was active, stop it and verify inactive. If it was initially inactive or failed, do
+not start it for validation. Classify journal and paths before SQLite, then guard only the existing
+authoritative database. Perform copy, publication and complete main-plus-sidecar retirement.
+
+Call `DropInWriter.apply(record, database_payload(destination), journal_writer)`. It stages the operation inode and durably records `written_dropin_identity` before creating any public link. The owner runs daemon-reload and effective destination validation only after `DURABLE/none`. `NOT_PUBLISHED/write_failed` proves the exact prior target and parent mode remain and no publication occurred, so the owner reverses database retirement, verifies old source/configuration and restarts only if previously active. `NOT_PUBLISHED/prior_identity_changed` preserves the target and all record/database evidence, keeps the service stopped, and refuses rollback or overwrite. `VISIBLE_UNPROVEN/record_binding_unproven` returns `record_durability_unknown`; all VISIBLE_UNPROVEN outcomes preserve source, destination, target, prior backup and journal and forbid rollback, start, retention or removal. If reload/effective validation fails after `DURABLE`, restore prior state using the identity-bound backup contract and verify old effective path before source restoration. A restore identity conflict maps to `database_path_indeterminate`; other NOT_PUBLISHED restore failures map to `rollback_failed`; VISIBLE_UNPROVEN restore maps to `configuration_durability_unknown`. Restart only if the service was originally active and only after prior configuration and source restoration are durable. A subsequent service-start failure maps to `service_start_failed`.
+
+
+
+Only proven `DURABLE/none` drop-in publication and configuration, followed by the durable `MoveRecordV1.stage="DURABLE"` and matching same-boot witness, permits post-switch work. The witness at `durable_witness_path(operation_id)` binds the immutable destination identity, namespace/drop-in digests, boot ID and transaction nonce. Cleanup-only journal replacements may replace the journal inode without invalidating the witness. The witness does not bind mutable full-journal bytes or inode. A journal `VISIBLE_UNPROVEN` preserves source, destination, config, record and witness evidence and denies start, rollback and retention. A pre-DURABLE rollback is allowed only after a fresh read proves no DURABLE record can be visible. After reboot, persisted DURABLE stage bytes with a changed `stage_write_boot_id` prove their durability, while destination, configuration and namespace fields are revalidated.
+
+If the source holder scan finds a holder or cannot complete, do not retire or switch configuration. For a system request, persist `ABORTED_OLD_VALIDATED` only after verifying old effective config and source identity, close the guard, and restart only when prior ActiveState was `active`. Keep the target request/journal for retry. Otherwise continue with the guarded copy and complete retirement manifest. The source guard remains owned by the transaction caller through retirement, retention, and receipt publication, but `reconcile_retention` does not receive or act on the guard. The caller closes it before any daemon restart.
+
+Only after the drop-in is proven durable does the owner write and fsync `MoveRecordV1.stage="DURABLE"` with the current boot ID, destination identity, effective namespace digest, drop-in digest, nonce, and derived witness basename. A `VISIBLE_UNPROVEN` record replacement is a return outcome, never a stage. It blocks both rollback and start until a later read/fsync resolves authority. A pre-DURABLE rollback is allowed only after a fresh read proves no DURABLE stage can be visible. Once DURABLE may be visible, preserve all source, destination, config, and journal evidence.
+
+After `JournalWriter.replace` for the console CONFIG_WRITTEN state is proven DURABLE, the owner runs filesystem retention. The system owner requires system DURABLE and its witness. System retention receipts and the complete retention record update are each durably published before start. Service state follows the exact rule below. For an initially active service, successful completion requires `active` and an authenticated report of the destination. For prior `inactive` or `failed`, no start occurs and the completion reply uses that stable state with a null reported path. Transitional or unknown service state cannot produce a terminal completion receipt.
+
+After service/path verification or inactive completion, publish and fsync `SystemCompletionReceiptV1`. Persist the exact completion receipt name and identity in `MoveRecordV1` through a `JournalWriter.replace` returning DURABLE before operation-bound record removal. A VISIBLE_UNPROVEN journal update returns `record_durability_unknown`, preserves all evidence and forbids cleanup. `JournalWriter.remove` requires the exact system DURABLE stage and receipt identity, and must return `REMOVED_DURABLE` before witness removal. An uncertain unlink retains completion receipt and witness for retry. There is no mutable fixed latest-result receipt.
+
+- **Failure after retirement but before settings durability**: restore every moved source entry in
+  reverse order and verify it before cleanup. A durable settings write makes the destination
+  authoritative. If writing the subsequent `CONFIG_WRITTEN` record returns `NOT_PUBLISHED` or
+  `VISIBLE_UNPROVEN`, preserve the destination and complete record evidence. Recovery re-reads the
+  exact settings, pins/revalidates `settings_parent`, fsyncs it, verifies generation + 1 and the
+  committed-settings digest, then persists `CONFIG_WRITTEN` with the complete PREPARED retention
+  map. No retention move, receipt publication or journal removal proceeds until that stage write
+  returns `DURABLE`.
+- **UNPROVEN settings durability**: do not roll back or remove the record. Preserve destination,
+  retired manifest and record, and report `settings_durability_unknown`. A later start retries the
+  settings-directory fsync. Only durable `CONFIG_WRITTEN` for console or `DURABLE` for system
+  permits retention reconciliation and caller-owned receipt/record finalization.
+
+If a retention no-replace collision occurs after a successful start, stop the service, verify it is inactive, preserve post-start destination rows and all source/retained entries, and keep the DURABLE journal and witness. Retry must reconcile, restart an originally active service on the destination, verify reported path, publish completion, and remove the journal only after those checks.
+
+### 6.3 Daemon path and explicit first-use creation
+
+`configured_database(environ=None, *, db_override=None) -> DatabaseSelection` runs only from module-level `main()`. `DatabaseSelection` carries the absolute path, source (`DEFAULT`, `CONFIGURED`, `INVALID_FALLBACK`, or `CLI_OVERRIDE`) and whether first use may initialize it. Absent/empty environment selects the default and permits first-use. A canonical custom environment path selects `CONFIGURED` and missing-file creation is forbidden. A valid explicit `--db` selects `CLI_OVERRIDE` and may initialize only that selected path when no move journal binds it. An invalid environment value emits one bounded `database_path_invalid` warning, selects the resolved default as `INVALID_FALLBACK`, and never opens or creates the invalid value. Do not resolve environment in a `DaemonPaths` default expression. Direct `Daemon(paths)` callers and existing temporary-path tests remain compatible. `setup-state.json` stays at fixed `/var/lib/appio/setup-state.json`. `iod.lock` remains adjacent to the selected database.
+
+`FirstUseAdmission` is immutable runtime data with `{path:absolute_path,
+identity:FileIdentity,created:boolean}`. `ensure_database_first_use(selection, parent_fd)` validates
+and pins the parent, then creates the database with O_EXCL only when authorized. It returns the
+admitted identity and closes its descriptor before handing the resolved path to the existing
+steady-state daemon API. The service lock remains held through admission and open.
+
+The startup gate performs no SQLite connection and never creates the main database. With no change journal, it validates effective path/namespace and the system database-parent ownership/mode policy in section 6.1. For an absent default database with no journal, it performs only a parent write/fsync/unlink/fsync probe and leaves main-file creation to `iod.py`. For an existing selected database, it opens the main and known sidecar entries no-follow, verifies their metadata/identities and probes the parent write/fsync/unlink/fsync path inside the unit sandbox. It never opens SQLite. An absent configured non-default path fails closed. `PREPARED`, `CREATING`, `COPIED`, `PUBLISHED`, `RETIRED`, or unresolved `VISIBLE_UNPROVEN` evidence blocks a new system service start. A durable PREPARED record leaves the old path authoritative and refuses any new start; an already-active service is not altered by the gate, and helper retry validates old config/source before resume or rollback. `CONFIG_WRITTEN` is console-only and is not admitted by the system gate. `ABORTED_OLD_VALIDATED` permits only verified old effective config/source. A same-boot `DURABLE` state requires the exact root-owned witness. An earlier-boot persisted DURABLE record is admitted only after verifying current boot identity, destination, effective path/namespace, complete retention state, valid receipt and successful sandbox parent-write probe. An absent journal with matching completion receipt and witness is validated but the gate performs no cleanup.
+
+## 7. Helper boundary, request, status, and result decoding
+
+### 7.1 Syntax and authenticated validation
+
+Add `set-database <absolute-path>` to the existing fixed helper verb set. The installed stdlib-only shim accepts exactly three argv elements for this verb and performs only pure syntax checks first. `parse_invocation` validates executable, verb, arity, absolute lexical path shape, byte length, NUL/control characters, `..`, and the allowed path grammar without NSS or filesystem access.
+
+After caller identity is established, `accept_invocation` validates trusted runtime, NSS-derived caller paths, the system database-parent policy in section 6.1, and system namespace policy through `SetupDeps` before dispatch or helper lock mutation. The entry point performs this acceptance after pure syntax preflight. `Invocation.database_path: str | None = None` is appended after existing fields. `dispatch` repeats lexical and authenticated filesystem validation for manually constructed `Invocation` values. Existing verbs reject extra argv. Keep fixed forms `HELPER_ARGV + ("export-history",)`, `HELPER_ARGV + ("set-sample-period", seconds)`, and `HELPER_ARGV + ("set-database", absolute_path)`. The fixed policy remains the existing single polkit action for `/usr/bin/appio-setup`.
+
+### 7.2 Caller-owned request correlation
+
+Before launching `set-database`, `export-history`, or `disable`, `SetupClient.invoke(verb, *, period_seconds=None, database_path=None)` allocates an operation ID and creates the exact `SetupRequestV1` at the passwd-derived caller path `<home>/.local/state/appio/setup-request.json`. It accepts `database_path` only for `set-database`, adds only that verb's one absolute path argv element, and preserves helper argv for the other verbs. It uses the stable user settings lock, verifies no nonterminal request exists, creates the record with `O_EXCL|O_NOFOLLOW`, mode `0600`, fsyncs file and parent, and binds operation ID, caller UID, verb, destination/null, and creation time. There is no request age expiration. A slow operation keeps its request and retries the same operation ID.
+
+The helper derives the request path from authenticated `PKEXEC_UID` and NSS, pins it no-follow, validates exact bytes, owner, mode, link count, verb, UID, destination, and operation ID, then adopts that ID. It never writes or removes the caller-owned request. A direct authorized CLI invocation without a request allocates a helper operation ID. It does not accept a new argv operation ID or destination for export.
+
+`status` binds to an existing request and returns only that caller's matching operation. If it cannot prove a matching nonterminal record or terminal receipt, it returns `operation_unresolved`. With no request, it returns current configured/reported facts and null operation/result identity. It never reads a mutable latest-result pointer and never mutates records.
+
+The `status` verb is read-only. It reads the effective `systemctl show` snapshot, validates the section 6.1 parent policy and namespace state, opens configured or reported database read-only through no-follow descriptors when determinate, and reads only fixed schema-validated journal/receipt paths through the root filesystem boundary. It does not stop/start the service or modify settings, requests, records, receipts, or witnesses.
+
+`SetupClient` alone removes the request after validating a matching terminal reply's operation ID, UID, verb, selected destination, receipt identity when present, and result. A direct terminal pre-admission `disable` error has the exact matching operation ID, null operation fields and receipt identity, and a non-null bounded error. That correlated reply permits request removal because no export operation or service change was admitted. A `status` reply reporting `operation_unresolved` preserves the request. Removal unlinks the exact pinned request inode and fsyncs the caller state directory. Timeout, uncertain launch, malformed reply, authentication cancellation after launch, or unmatched result also preserves the request.
+
+### 7.3 Exact result compatibility
+
+New producers emit the complete extended `SetupResultV1` key set. The decoder accepts either the exact legacy 12-key result set or the exact complete extended set. It rejects partial extended sets and all unknown keys. Legacy fields retain their existing meanings. The canonical retained-path key is `retained_paths`, shared by helper output, status, UI, and decoder. Exact-key admission rejects all other spellings.
+
+`retained_paths` is a unique, bounded array of absolute paths and appears only when backed by a verified retention receipt. `export_cutoff` has exactly four independently nullable values `boot_id`, `iod_epoch`, `seq`, and `cutoff_mono_ns`. The all-null shape is valid when the store has no IOD checkpoint. Preserve every existing `ExportResult` field.
+
+`SetupResultV1.state` carries one of the seven `ServiceSummaryState` members for every verb and both response shapes. Producers preserve the baseline service-summary computation in `_empty`, `_shape` and the activation probe. The accepted helper verbs are `install-delegation`, `enable`, `disable`, `status`, `restart-user-manager`, `export-history`, `set-sample-period`, and `set-database`. The reply verb and UID must match the invocation. Exact legacy responses remain admissible for existing verbs and retain the baseline field validation, including the sample-period enum and verb restrictions. `set-database` requires the extended shape because its result requires operation evidence.
+
+The exact extended field rules are keyed by invocation and, for a `status` reply, the pinned caller-owned `SetupRequestV1`. A status request's verb selects the operation field. If status cannot prove a matching durable record or receipt and a specific outcome, it reports `operation_unresolved` in that request's operation field and preserves the request. A passive status with no request carries null operation ID, receipt identity, `database_state`, and `export_state` while still reporting configured and daemon-reported path facts.
+
+| Invocation or matched status request | `database_state` | `export_state` |
+| --- | --- | --- |
+| `set-database`, or status bound to its request | One `DatabaseOperationState` member | null |
+| Direct `export-history` | null | One non-null `ExportOperationState` member |
+| Status bound to `export-history` request | null | Receipt- or collision-evidence-backed outcome, otherwise `operation_unresolved` |
+| Direct `disable` after export admission | null | One non-null `ExportOperationState` member |
+| Status bound to `disable` request after export admission | null | Evidence-backed outcome, otherwise `operation_unresolved` |
+| Direct terminal `disable` failure before export admission | null | null, with a non-null bounded `error` and matching operation ID |
+| Status bound to `disable` request with no durable evidence of the pre-admission result | null | `operation_unresolved` |
+| Passive `status`, `install-delegation`, `enable`, `restart-user-manager`, `set-sample-period` | null | null |
+
+A direct terminal `disable` reply may use null operation fields only when the helper rejected the request before export admission and before changing service state; it returns its bounded failure detail in `error` and carries the matching request operation ID. The client may retire that exact request after validating the direct terminal reply. A later status call cannot infer that terminal outcome from missing records, so it returns `operation_unresolved` and preserves the request.
+
+`PUBLISHED` requires the matching durable export receipt. `destination_exists` is returned only after a no-follow check proves that the operation's generated destination is occupied by an inode that is not its published output. A status reply requires durable operation-bound evidence identifying the generated destination before it may report that collision; without such evidence it reports `operation_unresolved`. Other errors that lack proof of one specific outcome also use `operation_unresolved` with bounded source/error detail. Thus a verified collision is never remapped to unresolved, while a missing receipt alone never proves publication or collision.
+
+Every decoded `set-database` reply carries a database outcome, including admission failures. The client validates status correlation against its pinned request even when the reply has verb `status`. A status reply with unverifiable operation evidence cannot satisfy terminal request removal. `database_not_in_effect` remains a UI status derived from configured and reported path facts and is not encoded in `database_state` without an active database request.
+
+Validate each non-null operation token against its own enum and the table. Reject unknown tokens in every enum, transaction tokens in service-summary `state`, service-summary strings in operation fields, cross-field substitutions, wrong-verb non-null fields, and null where the selected row requires an outcome.
+
+The `DropInWriteResult` mappings in section 6.2 populate `database_state`. `NOT_PUBLISHED` maps to `dropin_write_failed` except `prior_identity_changed`, which maps to `database_path_indeterminate`. `VISIBLE_UNPROVEN` maps to `configuration_durability_unknown`. `service_reload_failed` is reported only after durable prior-drop-in restoration and source rollback. Each token remains subject to the table and matching operation evidence.
+
+## 8. Root export and existing disable/import behavior
+
+Resolve export source from the authenticated daemon-reported `database_path` when the daemon answers. Otherwise use the determinate merged systemd configuration. Refuse `source:database_path_unresolved` when neither source is safe. Admit the source through `open_database_fd`, verify ownership/parent/sidecars, and run complete shared schema and semantic validation on the staged online backup. Do not take a writer guard.
+
+The export backup deadline is an `EXPORT_TIMEOUT_SECONDS` parameter with default `min(900, max(15, ceil(physical_size / (32 MiB/s))))` seconds. The pinned physical main/WAL/rollback-journal sizes determine `physical_size`, absent sidecars count as zero, and backup/progress plus staging-to-anonymous copying check the deadline. The system move has no fixed database-size cutoff inside its worker. The GUI/helper process deadline remains 900 seconds.
+
+For explicit root export, keep existing anonymous caller-owned publication. Root staging is validated, copied into an `O_TMPFILE` inode, changed to the NSS-selected caller owner, fsynced, and linked under generated `iod-export-<operation_id>.db` in the caller's home using no-replace publication. The helper never accepts an arbitrary destination path from argv.
+
+Before linking the anonymous output, publish and fsync `RootExportIntentV1` under `/var/lib/appio/export-history-intent-<operation_id>.json`. It binds caller UID, source identity, generated destination, staging identity, verification, and each nullable cutoff field including `seq`. `VISIBLE_UNPROVEN` forbids linking until retry proves intent durability. If an output is already present on retry, adopt it only when its no-follow identity matches the durable intent. If the output is absent and the operation remains PREPARED, the helper may redo the verified backup and durably replace the unpublished intent with the new staging identity before a link attempt. Once an output link is present, the intent is immutable. A different final identity is `destination_exists` and preserves intent/output.
+
+After output link succeeds and the caller output directory is fsynced, publish immutable `RootExportReceiptV1` at `/var/lib/appio/export-history-<operation_id>.json`. The receipt includes complete source/output identities, full verification, state `PUBLISHED`, and all four nullable cutoff fields including `seq`. Only after receipt durability may `RootExportWriter.remove_intent` remove the matching intent by operation ID and exact intent/receipt identities. Intent-removal uncertainty retries idempotently from the receipts. Status matches operation ID and caller UID, never a latest-result file.
+
+The returned `ExportResult` preserves `path`, `boot_id`, `iod_epoch`, `seq`, and `cutoff_mono_ns`. All nullable evidence is carried through the exact wire result. Same-operation retry after timeout returns the matching immutable receipt rather than exporting again. Different operation, UID, or output identity is refused.
+
+`disable` still runs `prepare_export` before service shutdown, retains its anonymous caller-owned output descriptor, stops the service, verifies clean shutdown, and passes the same `ExportResult` to `CollectorCoordinator.accept_export`. Its publication phase uses the same operation-ID-generated `iod-export-<operation_id>.db` destination and durable `RootExportIntentV1`/`RootExportReceiptV1` correlation as `export-history`. After clean shutdown and validated backup transfer to the anonymous inode, the helper durably publishes the intent before no-replace linking, fsyncs the caller output directory, durably publishes the receipt, and only then returns `export_state:"PUBLISHED"` with the matching receipt identity. This preserves the existing shutdown and import order while making status/retry operation-bound. A proven destination collision returns `destination_exists`; a failure without specific receipt or intent evidence returns `operation_unresolved`. A `disable` failure before export admission has null operation states and a bounded error as specified in section 7.3.
+
+## 9. UI and status facts
+
+Keep `system_services` and `sampling_period` in `SettingsDialog.ROWS`, and add `history_database` and `system_history`. Keep the existing default focus and support focus requests for both new keys. The console row uses `history_database_row`, `history_database_path`, `history_database_change`, `history_database_export`, and `history_database_status`. The system row uses `system_history_row`, `system_history_path`, `system_history_change`, `system_history_export`, and `system_history_status`.
+
+The status protocol's optional `database_path` is the daemon-reported path. Extend frozen `ServiceFacts` by adding defaulted fields after existing positional fields: `configured_database_path`, `reported_database_path`, `database_path_observed_at`, `database_path_source`, and `namespace_snapshot_sha256`. The configured path comes from the validated effective systemd snapshot. The reported path comes only from the matched daemon status request. Keep them distinct. `production_probe` remains unprivileged and never stats, opens, or parses root-only database/transaction files. Silent-service readability and journal facts come only from the explicit read-only helper status response.
+
+The console row shows the selected resolved path, pending destination and restart message, exact retained paths after completion, and `--db` override state. Change is disabled under `--db`. Cancel independently rechecks profile/source/generation/operation ID. Console Export targets the active database, not a pending destination, and never replaces an existing target.
+
+The system row shows configured and daemon-reported paths independently. When a determinate configured path is silent/unconfirmed, show `configured, not confirmed`. A path mismatch shows both and `database_not_in_effect`. For an initially inactive/failed service, Change may complete without starting the service and the row remains not confirmed until a later daemon report. Export is enabled only with a determinate source and positive current readability evidence.
+
+Periodic probes do not invoke polkit and cannot refresh privileged readability facts. A user-triggered `Check…` invokes one bounded read-only status helper call. Positive readability is cached for 30 seconds and bound to configured path and file `(dev, ino)`. Expiry or path/identity/result changes invalidate it. Authentication cancellation or timeout leaves readability unknown and Export disabled.
+
+Helper work runs through the serialized SetupClient worker. Qt updates occur on the GUI thread through immutable replies. Each result is fenced by the operation ID and UI generation. On a long-operation timeout, issue at most one read-only status request after the child is reaped and the helper slot is released. Keep the dialog open, show `Checking…`, then display the matching receipt/stage or `Outcome unknown; Retry`. Never claim success from process exit alone.
+
+## 10. Acceptance contracts for reviewed findings and required regressions
+
+No acceptance test in this section is represented as a test of an already-implemented feature API. Existing source/tests may establish baseline behavior only. Future implementation tests must observe the contracts below through their real caller seams.
+
+| Finding or required regression | Normative assertion |
 | --- | --- |
-| Settings file absent | default path; first change creates it |
-| Settings file foreign or unparseable | without pending move, default plus one log line; with pending move, `settings_foreign` preserves settings bytes, record and database identities |
-| Pending move settings/profile/generation differ | `changed_elsewhere` before SQLite opens or source retirement, pending request retained |
-| Selected database is already the current path/inode | `unchanged` before transaction creation or service stop |
-| `--db` in effect | row shows the override; `Change…` disabled; a pending record is left for the next normal launch |
-| Pending record exists | row shows it; the move runs at the next start |
-| Another appio instance is running at start-up | take the shared lock after it; on a 180 s timeout exit with `another_instance`; the record is kept |
-| Two processes resolve different lock paths | impossible by construction: the path is `<passwd home>/.local/state/appio/instance.lock`, independent of the environment |
-| Change/Cancel in a live window | stable settings lock and expected operation-ID comparison; stale display returns `changed_elsewhere`, advanced transaction returns `move_in_progress`, foreign settings returns `settings_foreign` |
-| A writer holds the source database | refused `database_in_use`; setting, source, and destination untouched |
-| A published copy is owned by a replacement transaction | finish PREPARED/PUBLISHED by recorded inode state; keep the prior verified copy until the new one verifies |
-| Destination exists without a matching record inode | refused `destination_exists` |
-| Destination matches the recorded temporary inode | treated as published, adopted, temporary alias removed |
-| Destination directory missing, not writable, shared, or wrong mode | refused `destination_unwritable` / `database_directory_shared`; neither side creates a directory |
-| Source missing | refused `source_missing` |
-| Source is not a database or is corrupt | `source_not_a_database` / `verification_failed` |
-| Source identity changed or a holder is detected during recovery | `source_changed` / `source_in_use`; keep source, published destination and record; no generic cleanup |
-| Copy interrupted | the next attempt removes exactly the recorded temporary and sidecars and copies again |
-| Settings commit fails | the published copy and the record are removed; old file and setting stay; the console starts on the old path |
-| Retired files cannot be deleted | console starts on the new path with the retained path in the banner |
-| Another process still holds the old database open | the switch is deferred **before** it happens: `source_in_use` with `open_by_pid:<n>`, settings untouched, record kept |
-| The old path was recreated by another process before the rename | refused `source_changed`; nothing renamed, settings untouched |
-| A process opened the file between the scan and the rename | the retired files are retained as `<name>.retained-<timestamp>` and reported (`retired_in_use`); no write is silently destroyed |
-| Settings commit fails after the rename | every retired file is renamed back, the copy and record are removed, the console starts on the old path |
-| Service stop fails | `service_stop_failed`; nothing copied, drop-in untouched |
-| Effective path indeterminate | refused `database_path_indeterminate` naming `DropInPaths` |
-| Drop-in write or reload fails | previous drop-in restored, directory mode restored, service restarted when it was active, old file in place |
-| Restore also fails | `rollback_failed`, both paths retained, service stopped, record retained, resumable rerun |
-| Daemon status fails after durable switch | keep the destination selected and record; stop service and retry verification/start without rolling back committed destination rows |
-| Daemon does not report the new path | `database_not_in_effect` naming both values and the winning drop-in |
-| Helper exceeds the window's deadline | `change_pending`, one observation, exact visible state |
-| Consent denied / cancelled | `consent_denied` / `cancelled`; nothing changes, no helper runs |
-| Export target exists | refused; no overwrite, no truncate |
-| A writer is active during an export | not blocked: the export takes a consistent online snapshot with no writer guard |
-| Export source unresolvable | `source:database_path_unresolved` |
+| F-P3-01 retention/finalization ownership | Branch 0 admits only console CONFIG_WRITTEN or system DURABLE after a durable journal replacement, returns filesystem readiness, and leaves owner evidence untouched. Console publishes `RetentionReceiptV1`, stores its identity through a durable replacement and removes only with the matching CONFIG_WRITTEN record/receipt. System keeps DURABLE record/witness through retention, receipt and service/path checks, then publishes `SystemCompletionReceiptV1` before operation-bound removal. |
+| F-P3-02 exact record and durability states | Schema inventory tests assert every `MoveRecordV1`, including console settings-parent identity and committed-settings digest, witness, retention receipt, completion receipt, request, root export intent/receipt, and result field exactly once. Fsync-failure tests distinguish `NOT_PUBLISHED`, `VISIBLE_UNPROVEN`, and `DURABLE`, and `RecordRemoval` outcomes. `VISIBLE_UNPROVEN` is never an on-disk stage and cannot enter rollback/start. |
+| F-P3-03 root export and timeout correlation | Timeout after anonymous link preserves request and exact intent/receipt evidence. Same-operation retry returns the matching receipt, including caller UID, generated destination, verification, `seq`, and every nullable cutoff field. Different UID/operation/output cannot satisfy the request. A timeout without matching proof returns `operation_unresolved`. |
+| F-P3-04 companion protocol synchronization | Descriptor substitution test proves the opened inode remains authoritative while `PRAGMA database_list` may show the public path. Test derived main/sidecar names and late WAL visibility. Decoder tests require the single canonical retained-path key, the exact 12-key legacy or full extended result shape, and rejection of partial extended shapes and unknown keys. Systemd fixtures include every queried property. |
+| F-P3-05 first-use boundary | The gate probes only the parent and leaves absent default DB untouched. A separate daemon operation performs `O_EXCL|O_NOFOLLOW` main-file creation before first SQLite open. Missing configured non-default and journal-bound move sources fail before any SQLite call or file creation. Lock-file creation is tested separately. |
+| Witness survives mutable journal replacement | Replace journal bytes/inode for allowed cleanup-only fields while preserving the immutable tuple and nonce. The gate accepts the matching witness. Independently change destination, destination identity, namespace digest, drop-in digest, boot ID, operation ID, or nonce and assert refusal. |
+| Initially inactive/failed completion | With prior ActiveState `inactive` and separately `failed`, assert no `systemctl start`, preserve stopped state, verify effective destination and namespace, publish completion with null reported path when daemon did not answer, then remove only after receipt durability. |
+| Nullable export cutoff compatibility | Test all-null cutoff evidence and independent null/non-null combinations for `boot_id`, `iod_epoch`, `seq`, and `cutoff_mono_ns`. Preserve `seq` through intent, immutable receipt, SetupResultV1, timeout retry, and `ExportResult`. |
+| Post-start retention conflict and retry | Start an originally active service on destination, inject a no-replace retention collision, stop it, preserve post-start destination rows and DURABLE evidence, resolve the collision on retry, restart on destination, verify reported path, and remove the journal only after completion receipt/status verification. |
+| F-P4-01 console finalization state | A crash after settings commit but before receipt publication re-reads exact canonical destination settings, verifies generation + 1, settings-parent identity and committed-settings digest, then persists `CONFIG_WRITTEN` with a complete PREPARED retention map through a DURABLE journal replacement. Reconciliation, receipt publication and journal removal reject any earlier console stage. |
+| F-P4-02 completion service-state admission | Schema and decoder tests admit only `active`, `inactive` or `failed`. An initially active move requires active plus reported destination. An initially inactive/failed move requires inactive/failed plus null reported path. Transitional, unknown or missing states cannot publish VERIFIED or remove journal/witness. |
+| F-P5-01 transaction-only descriptor scope | Replace a public basename after admission and prove each transaction/migration/export connection still reads the admitted inode with its descriptor open through close. Separately assert steady-state store APIs remain lock-admitted and tests prove cooperating writers quiesce before retirement. Record the same-owner path replacement boundary as outside this feature's threat model. |
+| F-P5-02 exact drop-in durability result | Exercise every legal forward `DropInWriteResult` and restore `DropInRestoreResult` state/reason pair. Forward NOT_PUBLISHED maps to `dropin_write_failed` except `prior_identity_changed`, which maps to `database_path_indeterminate`. Restore NOT_PUBLISHED preserves exact target and parent pre-call state; VISIBLE_UNPROVEN maps to `configuration_durability_unknown` and cannot rollback/start/retain/remove. Test in-place present-file restoration on the operation-written `(dev, ino)`, absence restoration, prior parent-mode restoration, reload/effective old-path checks, and source rollback before prior-active restart. |
+| F-P5-03 PREPARED startup gate | A durable system PREPARED record blocks a new ExecStartPre before service stop/move. With an already-active service, the gate does not stop it. Helper retry revalidates old config/source before resume or rollback. |
+| F-P7-01 exact result-state compatibility | For every existing verb and both exact response shapes, admit all seven baseline `ServiceSummaryState` members and reject an unknown service token. Test `set-database` on the complete extended shape. Exercise every database/export enum member through its admitted invocation and matched-status request, every required/null cell in section 7.3, passive status, missing-proof status, disable before/after export admission, and each drop-in mapping. Reject unknown, cross-field, wrong-verb, partial-shape and null-required outcomes. Preserve the existing UI acceptance checks below. |
+| F-P8-01 exact prior drop-in restoration | Begin with absent and present prior fixed targets. Inject daemon-reload failure after durable new publication. Prove restore accepts only the operation-written inode, returns durable exact prior bytes/metadata or no-follow absence with prior parent mode and parent fsync, preserves substitutions, and treats visible-but-unsynced restore as unproven. Retry after crash and parent-fsync failure. No source rollback or prior-active restart occurs before durable prior restoration, daemon-reload/effective old-path verification, and source restoration. |
+| F-P8-02 empty systemd EnvironmentFiles collection | Against the exact query, accept a loaded response with the `EnvironmentFiles` property omitted as an empty collection. Also accept one explicitly empty property line. Reject any nonempty entry, mixed/duplicate empty entries, malformed entries, and an independently missing mandatory scalar. Verify an unsuccessful query and unloaded unit also refuse. |
+| F-P9-01 present prior-drop-in identity through restore crash | Start with a present prior file. Durably bind `written_dropin_identity`, move the exact `prior_dropin_identity` to the operation-bound backup alias, and publish the operation inode. On rollback, remove only the bound operation inode and restore the exact prior inode from the backup alias. Crash after operation-inode unlink and before backup restore, then retry from the absent-fixed/identity-matching-backup state. Replace either name with a same-byte different inode and require `prior_identity_changed` without unlinking or overwriting it. |
+| F-P9-02 prior fixed-parent mode restoration | Start with an empty parent at a non-`0711` mode, durably record its full parent identity and prior mode, then inject a failed reload after durable publication. Restore the exact absent drop-in and original parent mode, fsync, and verify both on that same parent identity. An unrelated entry found before mutation yields NOT_PUBLISHED/precondition_failed with target and parent unchanged. An entry appearing after target removal yields VISIBLE_UNPROVEN/parent_state_changed. Inject parent-mode setting/fsync failure, preserve unrelated entries, keep service stopped, and block source rollback until retry proves exact prior state. |
+| F-P9-03 exact disable/export outcome table | Test direct pre-admission `disable` terminal error as null operation fields plus bounded error, and verify exact request correlation/removal. A status follow-up without durable evidence returns `operation_unresolved`. Test `PUBLISHED` for export-bearing `disable` only after matching durable receipt. Test direct generated-destination collision as `destination_exists`. Status returns that collision only with durable request-bound destination evidence, otherwise unresolved. Match all cases to one table/prose rule and reject cross-field or wrong-verb values. |
+| F-P10-01 forward retry identity before journal gap | Stage and durably bind identity before public linking for initially absent and present prior targets. Inject a crash after link. Retry may verify/fsync only when the fixed target inode matches the durable binding. An absent or mismatched binding with a visible target returns `prior_identity_changed`, preserves the target and stops rollback/start. A same-byte inode substitute is always rejected. |
+| F-P11-01 stage and bind before public drop-in publication | Inject `NOT_PUBLISHED` and `VISIBLE_UNPROVEN` during journal binding. Assert the fixed target and prior backup remain in their exact pre-call state and no operation public link is visible. `record_binding_unproven` maps to `record_durability_unknown` and preserves PREPARED. Retry rereads/fsyncs the journal and never adopts/binds from a visible fixed inode. Test operation-bound no-replace backup/restore for absent and present prior targets, same-byte collision, operation-inode unlink, backup recovery and parent/fsync failures. |
 
-## 8. Test strategy
 
-All tests are rootless and use temporary roots through the existing seams.
+Additional acceptance coverage:
 
-1. **Settings and the pending record** (`tests/test_settings.py`): canonical settings bytes
-   with exactly three keys; refusal for `schema: 2`, a relative path, `..`, an extra key
-   (including `pending_path`), trailing junk, a BOM, a control character; absent ≠ foreign;
-   atomic write leaves no temp and keeps `0600`; the settings lock is exclusive and bounded;
-   two windows use barriers to interleave Change(X), Change(Y), then stale Cancel(X), proving Y
-   remains recorded and Cancel returns `changed_elsewhere`. A second environment selecting
-   another settings profile or default source refreshes and attempts Cancel with Y's *current*
-   ID; assert `changed_elsewhere`, byte-identical pending/settings files, and unchanged database
-   identities. Test stale Change similarly, and
-   test refusal to cancel an operation after its first temporary was created;
-   precedence `--db` > setting > default; the pending record round-trips; a corrupt record is
-   refused without deleting anything. Vary HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and XDG_DATA_HOME
-   across two processes. Assert a single passwd-derived pending record and operation lock,
-   preserve per-launch default resolution, and refuse a pending operation whose settings-path or
-   resolved-source binding differs. Test startup with generation 0/absent settings, foreign
-   replacement settings, a changed canonical generation, and the exact admitted post-commit
-   generation. All refusal probes preserve the settings bytes and database identities.
-2. **Database procedures** (`tests/test_database.py`): real SQLite files. Copy passes
-   `integrity_check`, schema validation, records its own counts; an export completes while a
-   live writer commits between pages, and that writer is not blocked; a WAL-only commit made
-   after publication is impossible to miss because the guard spans copy and rename (a probe
-   commits into the WAL while the guard is held and observes `SQLITE_BUSY`); a holder process
-   defers the switch; each of the **seven** recovery branches (1, 2, 2b, 3, 4, 5, 6) is
-   exercised from a fixture, and a crash injected at every manifest boundary (before the main
-   rename, between sidecar renames, after the main deletion, between sidecar deletions)
-   converges to one of them; a settings replacement that becomes visible while its flush
-   reports failure is treated as committed by re-reading; a live writer makes
-   `BEGIN IMMEDIATE` refuse `database_in_use`, and a writer that starts after the guard is
-   taken cannot commit until the guard is released (two processes); the backup is taken from
-   a separate read-only connection while the guard is held and completes (the round-5
-   stall); a WAL source produces a self-contained destination with no sidecars; recovery is
-   by inode for every crash point: before the link, between `os.link` and the stage write,
-   between the stage write and the temporary unlink, after the commit, and after the source
-   delete; a destination created between the absence check and the link is never replaced
-   (`EEXIST`); a substituted temporary symlink is detected and nothing is published;
-   runtime startup, and a target recreated between absence check and rollback restore is preserved
-   by RENAME_NOREPLACE. Assert its bytes/inode, every retired entry and the full record survive
-   with `recovery_target_exists`, and assert the affected daemon remains stopped. Pre-create a
-   retained target for both the main file and a sidecar, and inject creation between target
-   inspection and retention move. Assert both inode sets and bytes, the full manifest and
-   record survive, with exact `recovery_target_exists` and stopped service. Resume every
-   retention move after interruption, recognizing a matching target idempotently. Inject loss
-   after complete retention-record publication, main retention rename and each sidecar move.
-   Verify retention branch 0 runs before branch 2b, all paths remain reportable, and record
-   removal follows every retained entry and directory fsync. In the real helper sequence, collide
-   after daemon startup, assert it is stopped, exact `recovery_target_exists` decodes, the
-   DURABLE witness and all inode sets survive, and the destination keeps post-start rows;
-   remove the record only after all retained names are flushed;
-   `finish` of cleanup is idempotent, removes the temporary alias by inode, refuses a replaced
-   source inode, and removes the record last.
-3. **Start-up move** (`tests/p3/test_startup_move.py`): the lock path is identical for two
-   processes launched with different `HOME`, `XDG_RUNTIME_DIR`, and `XDG_STATE_HOME` values;
-   a failed exclusive attempt never leaves the process holding a shared lock it thinks it has
-   (no upgrade path exists); a second instance reads the committed settings only after the
-   lock, so it never opens a stale path; a foreign holder defers the switch with
-   `source_in_use` and the settings still name the source; a crash after the rename is
-   completed by branch 2, and the post-delete state by branch 2b, without a second generation; a pending record moves the database,
-   rewrites the setting, deletes the old file, removes the record, and opens the new path;
-   a `--db` launch skips the record and leaves it; an exclusive-lock holder (a simulated
-   second instance) makes the move defer with `another_instance` and the record survives;
-   branch exits and re-entry preserve shared admission and reread settings; same-path Change
-   returns `unchanged` without a record, generation bump, filesystem write, or service restart; a
-   failed commit removes the copy and starts on the old path; a failed delete starts on the
-   new path and reports the retained file; every crash point in D4's reconciliation resumes
-   to exactly one outcome, including `CREATING` with no recorded inode and a committed
-   settings file; the collector and the source both open the new path.
-4. **Daemon path** (`tests/p3/test_iod_database_path.py`): `configured_database` accepts an
-   absolute path and rejects relative, `..`, and control characters with exactly one log
-   line and the default; `main()` builds `DaemonPaths` from the environment;
-   `setup-state.json` is read from `/var/lib/appio` regardless; the lock follows the
-   database.
-5. **Status protocol** (`tests/p3/test_ipc_status_database.py`): the new key validates on
-   both sides; absent stays valid; relative, over-long, newline, and NUL values are refused
-   on both sides; `ServiceFacts.database_path` is populated from a reply and is `None`
-   without one.
-6. **Helper verb, drop-in and stages** (`tests/p3/test_setup_database.py`): canonical
-   drop-in bytes and parser round-trip; foreign content refused; unsupported characters
-   refused at boundary and payload; fixed config target; boundary argv refusals for
-   relative, `..`, `/`, missing parent, non-root parent, group-writable parent, shared system
-   directory, over-length, and a directory with a non-root-owned entry; a
-   `/var/lib/appio`-shaped directory holding `setup-state.json`, `staging/`,
-   `probes/<uid>/probe.bin`, and `sample-period.complete.json` is accepted; the apply sequence against fake runner and filesystem: stop only when
-   active, no start when inactive, effective-path verification while inactive, mode recorded
-   and restored on rollback, drop-in restored on failed reload, delete last, resumption from
-   the record, `unchanged`, `repair`, `moved_old_file_retained`, `rollback_failed`;
-   `database_state` decoder includes `service_start_failed` and every D11 outcome, while an
-   unknown field or state still refuses.
-7. **Export source and deadline** (`tests/p3/test_history_export.py` addition): the reported
-   path wins when the service answers; the merged configuration is used when it does not; an
-   indeterminate configuration refuses; an injected short deadline aborts a slow backup and
-   a larger one completes it.
-8. **Window** (`tests/p3/test_collector_window.py` addition): both rows exist with their
-   object names and focus; `--db` disables `Change…`; the console row shows and cancels a
-   pending record; stale Change/Cancel returns `changed_elsewhere`, and cancellation after a
-   temporary was created returns `move_in_progress`; the system controls follow D13's single
-   enablement rule including `configured, not confirmed`; a start-up deferral shows its
-   banner; `Export…` writes a verified file and reports it; long operations use the new
-   deadline.
-9. **Startup gate and fault recovery** (`tests/p3/test_database_startup_gate.py`): every
-   non-DURABLE stage blocks systemd startup before SQLite opens; `ABORTED_OLD_VALIDATED`
-   permits only the verified old path/config; DURABLE permits only the verified destination;
-   the record-stage write is fsynced/read back before start admission; a post-start status
-   failure preserves destination rows through retry. Exercise branch 2b with a real file-backed
-   daemon that performs its initial collection and retains rows written after migration. Assert
-   no destination write guard is held during this startup. Model actual removal of `/run/appio`
-   on service stop/restart and verify the witness under `/run/appio-setup` survives for a retained
-   DURABLE record. Verify helper provisioning and witness cleanup together.
-10. **Packaging** (`tests/test_packaging.py` addition): the installed shim accepts the new
-   verb with one absolute argument and rejects a relative one; the polkit policy still
-   declares exactly one action.
+- Real schema-1 and schema-2 SQLite fixtures with nonzero table rows. Tests prove private-only schema-1 migration and complete schema/table/count/integrity/foreign-key and semantic-state checks.
+- Transaction/migration/guard/copy/verification/export connections use the descriptor-bound opener and are tested for identity/lifetime. Steady-state console and daemon connections retain their lock-admitted APIs; tests prove cooperating writers quiesce before retirement. The same-owner path replacement boundary is stated explicitly.
+- Creation, publication, retirement, retention, receipt, witness, startup, completion and record-removal crash windows preserve exact inode/bytes and recover only by schema-bound operation evidence.
+- No-replace collision preserves unrelated target and transaction data. There is no history unlink path and no filename-pattern sweep.
+- Console startup uses one resolved path across bootstrap store, managed source and collector. `--once`, direct calls and import boundaries retain baseline compatibility.
+- Syntax failures are proven to occur before NSS/filesystem seams. Authenticated database-parent policy and namespace checks occur before helper mutation.
+- `ProtectSystem`, `ProtectHome`, read-write/read-only/inaccessible paths, root/bind namespace properties, `LoadState`, and inactive-service handling are covered by real-format `systemctl show` fixtures and rootless filesystem seams.
+- Systemd parser tests cover the exact query output where an empty `EnvironmentFiles` collection is omitted, a single empty value, nonempty/repeated entries, mixed/duplicate empty entries, each missing mandatory scalar, unsuccessful query, and unloaded unit. Only omission and a single empty value normalize to empty.
+- Drop-in restore tests exercise exact original prior inode restoration from its backup alias, operation-inode unlink, retry after the unlink-before-rename crash point, same-byte inode substitutions at both names, prior absence, prior parent-mode restoration, fsync failures and required source-rollback/service-restart ordering.
+- Stage-and-bind tests inject both journal durability outcomes and prove fixed public names remain in their exact prior state until a matching identity is durable. Tests cover no-replace prior backup, present-prior original-inode recovery, absent prior target, unrelated target collision, operation-inode unlink, prior-backup restoration failure, and parent fsync.
+- **Drop-in durability results.** Inject failures at journal identity binding, public link, prior-backup rename/restore, operation-inode unlink, reload and parent fsync. Assert exact `DropInWriteResult` and `DropInRestoreResult` states/reasons and public mappings. No public link may precede durable identity binding. `NOT_PUBLISHED` proves the exact prior target state remains. `VISIBLE_UNPROVEN` blocks rollback/start/retention/removal. `DURABLE` publication requires exact desired bytes/metadata, durable journal-bound identity, exact prior-target disposition and all file/parent fsyncs. Prior-present rollback restores the original prior inode from its verified backup alias. Prior-absent rollback verifies no-follow absence and recorded parent mode. The backup alias is removed only by identity after the matching durable terminal receipt. Reload failure proves prior configuration and source restoration before prior-active restart.
+- UI tests prove generation fencing, exact operation binding, one serialized timeout status follow-up, no periodic polkit, no inferred success, and truthful status for configuration/record durability outcomes.
 
-## 9. Risks
+## 11. Exact rootless regression commands
 
-- **A large system database makes a visible pause.** The move is a full copy; on an 8 GB
-  store this is minutes with the service stopped. Mitigation: the consent text says so, the
-  window shows a working state with a 15-minute deadline, and no timeout is imposed inside
-  the helper.
-- **The console's move happens at start-up.** That is a deliberate trade: it is the only
-  moment when this process owns no writer and no reader.
-- **A move needs to be the only instance.** When another console is running, the move waits
-  for a later launch, and a console that starts while a move holds the exclusive lock waits up
-  to 180 s and then exits with `another_instance`. That is the price of never writing to a
-  database another process may be committing to, and it is bounded (close the other window and
-  restart).
-- **The daemon startup gate is part of database-path integrity.** If its fixed helper is missing,
-  untrusted, or cannot read the transaction record, systemd refuses daemon startup. This keeps a
-  reboot from opening a retired path and creating an empty database.
-- **Legacy and external clients.** A pre-feature binary launched after completion can create a
-  separate database at the former pathname because it uses its former configuration. The
-  migration preserves the source records committed before its guarded retirement. Current
-  entry points serialize with the mover and use the saved destination. Existing detected legacy
-  holders defer the move. No operation deletes a newly created old-path file whose identity
-  differs from the manifest.
-- **An export does not block collection.** It reads a consistent online snapshot without the
-  writer guard; only a move takes the guard, and a move happens at start-up when no collector
-  of this process is writing.
-- **A shared directory is the way to damage the host.** D14 bounds a root file operation to
-  a root-owned directory whose every entry is appio-owned.
-- **A path on an unsupported filesystem** (no directory `fsync`) fails `sync_failed` rather
-  than pretending durability.
-- **The status key breaks an old console for one restart.** Accepted deliberately.
+Run from the repository root after implementation. The command inventory below is preserved from the existing specification. The named new test files are implementation acceptance deliverables.
 
-## 10. Review dispositions
+```bash
+python -m pytest -q \
+  tests/test_schema.py tests/test_store.py tests/test_store_overflow.py \
+  tests/test_file_store.py tests/p4/test_file_history_isolation.py \
+  tests/p3/test_history_export.py
+```
 
-This section retains review history. Current requirements are the decisions and acceptance
-criteria in sections 2–9. Superseded mechanisms mentioned in this history have their current
-resolution stated in the later disposition.
+```bash
+python -m pytest -q \
+  tests/test_database.py tests/test_settings.py \
+  tests/p3/test_startup_move.py tests/p3/test_iod_database_path.py \
+  tests/p3/test_ipc_status_database.py tests/p3/test_database_startup_gate.py
+```
 
-### Round 1
+```bash
+python -m pytest -q \
+  tests/p3/test_setup_database.py tests/p3/test_setup_boundary.py \
+  tests/p3/test_setup_files.py tests/p3/test_setup_service.py \
+  tests/p3/test_setup_client.py tests/p3/test_history_export.py
+```
 
-| Finding | Resolution |
-| --- | --- |
-| F1 shared-directory chmod | D14 allowlist, every entry root-owned |
-| F2 reader actor still open | removed: the console moves only at start-up |
-| F3 factory closes over the startup path | D5a one resolved value |
-| F4 concurrent consoles | D16 record `flock` + settings lock + read-after-lock |
-| F5 rename visible before fsync | no rename; link + directory fsync before the commit |
-| F6 failure after the commit | D5 `moved_old_file_retained` + record-driven retry |
-| F7 inactive service unverified | D11 step 7 |
-| F8 export source from environment only | D12 |
-| F9 no path into the window | D9 |
-| F10 decoder rejects new fields | D10 step 3 |
-| F11 unpinned descriptors | D4 trust model, pinned directory, inode reconciliation, no-replace link |
-| F12 systemd quoting | D6 character policy |
-| F13 controls disabled while stopped | D13 single rule |
-| F14 120 s GUI timeout | D15 |
-| F15 15 s export deadline | D12a |
-| F16 rollback itself fails | D11 `rollback_failed` + record |
-| F17 STATE_FILE owner | D8 |
-| F18 line references | §1 |
-| F19 row counts | D4 rule 6 |
-| F20 cancelled consent | §7 |
+```bash
+python -m pytest -q \
+  tests/p3/test_collector_window.py tests/p3/test_collector_owner.py \
+  tests/p3/test_p3_entry.py
+```
 
-### Rounds 2–5
+```bash
+python -m pytest -q tests/test_packaging.py
+bash packaging/arch/build-package.sh --check
+python -m pytest -q
+```
 
-| Finding | Resolution |
-| --- | --- |
-| R2-1 retire returns no future | removed with the runtime move |
-| R2-2 generation read before the lock | D5 step 3/5 read under the lock |
-| R2-3, F11 descriptor claims | D4 trust model + link + inode reconciliation |
-| R2-4, F16 interrupted run | D4 record + inode reconciliation |
-| R2-5 source deletion inside the copy | D4: retirement by rename, deletion only after the commit |
-| R2-6 failed settings write leaves a copy | D5 step 7 failure removes copy and record |
-| R2-7 directory mode | D14 rule 3 with recorded restore |
-| R2-8 racy source counts | D4 rule 6 |
-| R2-9 creating a missing parent | D14: never created |
-| R2-10 enablement contradiction | D13 single rule |
-| R3-1 delete before commit | D4/D5/D11 order |
-| R3-2 other processes writing | D16: exclusive application lock + read-after-lock, D4's `IMMEDIATE` guard held through the rename, and a `/proc` holder scan that defers |
-| R3-3 `0711` not content-checked | D14 rule 2 |
-| R3-4 mode changed without restore | D14 rule 3 + D11 rollback |
-| R3-5 `source_busy` cannot restore | removed with the runtime move |
-| R3-6 pattern-based temp sweep | the record names exact files |
-| R3-7 WAL sidecars after interruption | D4 rule 5 |
-| R3-8 deletion failure leaves no restore step | D5 failure outcomes + record retry |
-| R3-9 F19 table contradicted the body | corrected |
-| R4-1 adoption without provenance | D4 inode reconciliation |
-| R4-2 rename replaces | D4 rule 8 uses `os.link`; `os.rename` never used |
-| R4-3 marker erased before the commit | the record lives in a fixed path and outlives the commit |
-| R4-4 allowlist rejects the default directory | D14 rule 2 includes `setup-state.json`, `staging/`, `probes/` |
-| R5-1 pending key breaks the settings shape | D2: three keys; the pending move is its own record |
-| R5-2 guarded connection stalls its own backup | D4 rule 3: separate read-only backup reader |
-| R5-3 publication crash windows | D4 rule 9 + inode reconciliation covering both windows |
-| R5-4 fresh process does not discover the stage | the record is a fixed path discovered on every start |
-| R5-5 a concurrent Cancel is overwritten | D5 step 5 holds the settings lock through the commit; `Change…`/`Cancel` take the record lock and report `move_busy` |
-| R5-6 `--db` versus a pending move | D3: `--db` skips the pending move for that launch |
-| R6-1 temporary created before its inode is recorded | D4 rule 4: `CREATING` stage names the file before it exists; recovery adopts it by name, owner, and type |
-| R6-2 ambiguous terminal state after the commit | D4's terminal rule decides by the settings alone: commit only when they do not already name the destination |
-| R6-3 allowlist misses `sample-period.complete.json` | D14 rule 2 is an ownership invariant (every entry root-owned, no symlinks), not a name list |
-| R3-2 an older instance commits to the unlinked database | D16: the application lock is shared by every instance and taken exclusively for a move, so a move never coexists with another appio process |
-| R5-5 flock on a replaced record file | the record is data; mutual exclusion moved to the never-replaced `instance.lock` |
-| R7-1 environment-selected lock path splits the lock | D5/D16: one canonical path from `pwd.getpwuid(os.getuid()).pw_dir`, never from the environment |
-| R8-1 failed shared→exclusive upgrade drops the lock | D5: no upgrade path; exclusive first, downgrade by close + re-open, shared after |
-| R8-2 stale resolved path after waiting | D5: the database path is resolved only after the lock is held |
-| R8-3 stale published snapshot adopted | D4 terminal rule compares the source against `source_identity` and re-copies a stale destination |
-| R8-4 directory mode widened over populated contents | D14 rule 3: set `0711` only on an empty directory; a populated one must already be `0711` |
-| R8-5 export blocks live writers | `export_verified` takes no writer guard |
-| R8-3 (round 9) freshness skipped on the temp-identity branch | the recovery order puts freshness first and applies it to every adoption path |
-| R3-2 (round 9) a pre-feature process ignores the new lock | `retire_source` scans `/proc/<pid>/fd` and defers **before** the switch when any holder exists |
-| R10-1 WAL-only commits defeat a metadata fingerprint | D4 retires the source by rename inside the guard; no freshness comparison exists, so no comparison can be wrong |
-| R10-2 post-commit divergence between source and destination | the settings commit happens only after the source name is gone; a holder defers the whole switch before any commit |
-| R11-1 WAL sidecars left at the old path | the retirement renames the main file and every present sidecar |
-| R11-2 commit failure strands the source under the retired name | the commit-failure path renames every retired file back and removes the copy and record |
-| R11-3 no branch for the post-delete, pre-record-removal state | branch 2b completes exactly that state |
-| R10-2 a later opener can write the old path or the retired file | identity check before the rename refuses a recreated path; a raced opener's retired files are retained and reported instead of deleted; §9 states the limit |
-| R12-1 multi-file retirement lacked a manifest | the record carries `retired[]`, written per entry before its rename, and recovery walks it in a fixed order |
-| R12-2 guard lifetime absent from the API | `guard_source` returns the guard; `copy_verified` and `retire_source` take it; it closes after `delete_retired` |
-| R12-3 settings commit durability and ambiguous outcome | temp + fsync + rename + directory fsync, with the outcome decided by re-reading the file |
-| R12-4 test inventory omitted branch 2b | the test strategy names all seven branches and injects a crash at every manifest boundary |
-| R12-1 (round 13) per-entry manifest left unrecorded sidecars | the complete `retired[]` inventory is written and fsynced before the first rename |
-| R12-3 (round 13) durability unproven while evidence deleted | the commit returns DURABLE / UNPROVEN / FAILED; nothing is deleted until the directory fsync succeeds |
-| R13-1 adoption of a stale copy while the source exists | branch 1 always re-copies under a fresh guard; adoption only happens after the source name is gone |
-| R13-2 partial retirement removed the record | one reverse-order restore procedure covers every pre-commit failure |
-| R13-3 illustrated calls omitted the guard | D5 and D11 acquire, pass, and close one guard |
-| R14-1 a re-copy cannot publish over the existing destination | branch 1 removes the published destination by inode before re-copying |
-| R14-2 branches 2/2b skipped the durability retry | both confirm the settings directory fsync and keep everything on `UNPROVEN` |
-| R14-3 the manifest could be lost while renames survive | the record's parent directory is fsynced before the first rename |
-| R13-3 D11 calls omitted the guard | D11 binds one guard through copy, retirement, and deletion |
-| R15-1 D11 switched before retirement, so a started daemon could write rows branch 1 would discard | D11 retires before the drop-in switch, so a crash after the start is branch 2/2b, never branch 1 |
-| R16-1 system rollback could restart onto an absent source path | D11 restores the retirement manifest and verifies the original inode/path before restoring config or restarting the service |
-| R15-1 system service switched and wrote before source retirement | D11 retires the source before drop-in switch/start; ExecStartPre blocks reboot startup while any pre-DURABLE record exists |
-| R17-1 post-start verification failure could discard destination commits | after DURABLE switch, destination remains authoritative; stop and retain record on failure, never roll back |
-| R17-2 reboot could create an empty old-path database | the root-owned ExecStartPre gate blocks all non-DURABLE transactions before SQLite opens |
-| R17-3 branch 1 removed destination before source identity check | source identity and holder checks now precede any destination unlink; mismatches retain both copies |
-| R18-1 branch-1 mismatch/holder deferral contradicted general cleanup | explicit `source_changed`/`source_in_use` outcomes preserve destination, source and record; cleanup is limited to ordinary pre-retirement failure |
-| R18-2 active service stayed stopped on holder deferral | `ABORTED_OLD_VALIDATED` permits restart only after old path and inode validation; record remains deferred |
-| R18-3 guard opened source before recovery classification | D5/D11 classify filesystem state first, then guard an existing authoritative path; no SQLite open occurs for absent paths |
-| R18-4 replacement crash state | replacement record binds old/new inodes and the prior verified destination remains until new copy verified and record updated |
-| R18-5 DURABLE gate stage missing | system record stage is written/fsynced only after configuration directory fsync; ExecStartPre blocks through the interval |
-| R18-1 branch-owned destination removed by general cleanup | `source_changed` and `source_in_use` are explicit preservation outcomes excluded from cleanup |
-| R18-2 service left stopped after source holder deferral | `ABORTED_OLD_VALIDATED` preserves the pending record and permits the old service only after old config and inode validation |
-| R18-3 guard opened absent source path before recovery | classify first, guard only an existing authoritative inode, refuse without SQLite open if absent |
-| R18-4 recovery replacement lacked crash-state coverage | replacement binds old/new inodes and includes the backup/temp/final transition in recovery; preserved destination is not removed before source identity/holder checks |
-| R18-5 DURABLE startup gate state missing | settings parent fsync, then durable record-stage update and parent fsync, then startup admission |
-| R19-1 replacement final link could disappear | destination directory fsync precedes PUBLISHED; prior destination backup remains through durable commit |
-| R19-2 DURABLE record publication ambiguous | same-boot witness and post-reboot persisted-stage rule |
-| R18-1 cleanup erased branch-owned copies | explicit mismatch/holder outcomes preserve destination, source and record; generic cleanup excludes them |
-| R18-2 active service stopped on holder deferral | ABORTED_OLD_VALIDATED keeps the target record and permits the validated old path until a later helper retry |
-| R18-3 guard opened absent source before recovery classification | D5/D11 classify durable filesystem state before opening a guard on an existing path |
-| R18-4 branch-1 replacement crash state was incomplete | replacement substate carries old, new-temp, backup and published identities with recovery for each transition |
-| R18-5 DURABLE record stage was not persisted | config-directory fsync precedes record-stage write+fsync; ExecStartPre admits only persisted DURABLE state |
-| R19-1 replacement final link could disappear before backup removal | link final, verify inode, fsync destination directory, then record PUBLISHED; preserve backup through commit |
-| R19-2 visible DURABLE record stage lacked proof | same-boot volatile fsynced witness, or post-reboot observation of persisted stage bytes, gates ExecStartPre |
-| R19-3 cleared abort record lost pending target | ABORTED_OLD_VALIDATED retains the record as a deferred request |
-| R25-1 destination guard blocked daemon restart | branches 2/2b release destination guards before startup and retain recovery evidence through verification |
-| R25-2 service RuntimeDirectory removed the witness | helper provisions the witness under /run/appio-setup; service stop cannot remove it |
-| R25-3 settings lock release points conflicted | hold settings lock through record deletion or recovery-branch exit, finally-release on failure |
-| R25-4 stale pending-operation errors in inventories | section 7 and window tests use changed_elsewhere/move_in_progress/settings_foreign as defined in D5 |
-| R26-1 environment split pending coordination | one canonical per-UID pending record/operation lock, bound settings profile and source path; per-launch XDG database defaults preserved |
-| R26-2 startup could overwrite foreign/stale settings | exact profile/source/generation admission before SQLite or retirement, explicit absent-generation 0 and post-commit recognition |
-| R26-3 same path could stop service needlessly | `unchanged` preflight before transaction or stop |
-| R26-4 decoder omitted post-start failure state | `service_start_failed` declared and tested |
-| R27-1 cross-profile Cancel with a current operation ID | selected settings path and source binding are checked before operation ID in UI/API, with a two-environment regression test |
-| R28-1 rollback rename could clobber a recreated old pathname | every manifest forward/restore move uses renameat2 RENAME_NOREPLACE relative to pinned descriptors; target conflicts preserve both files and the record |
-| R29-1 retired-to-retained relocation could overwrite a previous retained file | the complete retention manifest uses RENAME_NOREPLACE for main/sidecars, collision preserves both inode sets and record, and final record removal follows all directory fsyncs |
-| R30-1 retention recovery lacked durability/precedence and post-start helper handling | complete retention mapping and parent fsynced before moves; retention branch 0 precedes cleanup; post-start collision stops daemon and preserves durable destination, witness and record |
+The package digest check runs after implementation sources are tracked and the package source digest is refreshed by the authorized implementation/package task. These commands do not include a host service transition or reboot.
+
+## 12. Packaging and executable trust closure
+
+1. Add tracked stdlib-only `data/libexec/appio-database-startup-check` with `#!/usr/bin/python -I`, installed at `/usr/lib/appio/database-startup-check`, mode `0755`, root-owned and not a symlink.
+2. Add `ExecStartPre=/usr/lib/appio/database-startup-check` to `data/systemd/appio-iod.service` and install the unit at its existing package destination.
+3. Keep `appio.database_startup_check` in the installed package module closure. Add the standalone installed executable path to both shim `_find_package_paths()` and `setup_boundary.production_runtime_paths()` trusted-runtime inventories. The pre-start executable has no argv path override and no environment-selected journal or witness name.
+4. Add the executable, unit reference, database drop-in target, schema-specific journal/receipt decoders, request and witness checks, and startup gate to rootless packaging/trust tests.
+5. Keep exactly the existing one polkit action and fixed `/usr/bin/appio-setup` path. Do not add an action or caller-selected command.
+6. Keep `/usr/lib/appio` root-owned and non-writable. Update tracked-source digest only in the authorized implementation/package task, then require `packaging/arch/build-package.sh --check` to pass.
+
+## 13. Planner sequencing
+
+1. Define the exact shared schemas/codecs and descriptor-bound `open_database_fd`/verification operations. Prove schema-1 private migration, schema-2 validation, WAL snapshots, semantic rows and descriptor substitution. Keep the private in-memory schema reference and steady-state locked APIs distinct from transaction/database-byte openers.
+2. Define temp sidecar inventory, `MoveRecordV1`, journal/receipt writers, typed forward `DropInWriteResult`, typed `DropInRestoreResult` for present/absent prior targets, O_TMPFILE stage, journal-before-public-link inode binding, no-replace backup/restore of the original prior target, parent identity/mode recovery, record durability, operation-bound removal and filesystem-only retention. Prove no public name appears before durable identity binding. Verify all forward/restore outcomes, same-byte substitution rejection, operation-inode rollback, prior backup recovery, fsync failures and owner-only finalization.
+3. Implement console settings/profile locking, SetupRequestV1, typed FirstUseAdmission and startup recovery, then wire `__main__`, `--once`, bootstrap store, managed source and collector factory to one path.
+4. Implement daemon DatabaseSelection/FirstUseAdmission, status path, full systemd parser including omitted-empty `EnvironmentFiles`, namespace digest, PREPARED/DURABLE startup gate and witness. The gate performs no SQLite connection. Add packaging reference only after rootless gate/parser tests.
+5. Implement helper syntax-before-NSS, authenticated system database-parent policy, fixed argv, request adoption, exact decoder and `_launch_helper(argv)`. Then implement journal-bound O_TMPFILE drop-in staging and identity persistence before publication, no-replace backup/restore of the original prior target, recorded parent-mode recovery, reload, record stages, witness, retention, receipts, service checks and operation-bound removal.
+6. Integrate root export intent/receipt around anonymous caller-owned publication for `export-history` and export-bearing `disable`, preserving the disable shutdown and coordinator-import order. Add console export/read-only status after request correlation and exact receipts.
+7. Add UI rows last after path facts, request correlation, timeout recovery and every operation outcome are typed and observable.
+8. Complete package/trust closure and source digest after tracked files exist. Run focused rootless groups above in order, then the full suite. Do not do host service operations in rootless validation.
+
+## 14. Verification limits for this synchronization
+
+This revision records the design and companion specification contracts. Feature implementation and acceptance execution remain pending. Static verification covers the mirrored schema block, numbered section inventory, canonical wire key, field-specific result grammar, recovery ownership, command inventory and planner ordering. Runtime verification results must identify the exact exercised implementation or baseline and retain their command and output evidence.
